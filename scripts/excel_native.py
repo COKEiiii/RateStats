@@ -23,6 +23,7 @@ if sys.platform == "darwin":
 
 import xlwings as xw
 from appscript import k as appscript_kw, mactypes
+from appscript.reference import CommandError
 
 
 @contextmanager
@@ -625,7 +626,13 @@ def action_board(plan_path: Path, writer="board") -> None:
                     try: book.close()
                     except Exception: pass
                     raise
-        finally:
+        except BaseException:
+            try:
+                inputs.close()
+            except Exception:
+                pass  # Keep the write error if the Excel session is already gone.
+            raise
+        else:
             inputs.close()
     save(out / "native-checks.json", checks)
 
@@ -1699,7 +1706,16 @@ def main(argv=None) -> int:
     parser.add_argument("-ReportOutput", "--ReportOutput", dest="report_output")
     args = parser.parse_args(argv)
     if args.operation in ("board","board-batch","board-single"):
-        action_board(Path(args.plan_path or args.plan), args.operation)
+        try:
+            action_board(Path(args.plan_path or args.plan), args.operation)
+        except CommandError as exc:
+            if exc.errornumber not in (-609, -600):
+                raise
+            import traceback
+            from market_rates.failure_summary import record_failure
+            traceback.print_exc()
+            record_failure(f'Excel 进程连接中断（macOS {exc.errornumber}）')
+            return os.EX_TEMPFAIL
     elif args.operation=="board-repair":action_board_repair(Path(args.plan_path or args.plan))
     elif args.operation=="fx":action_fx(Path(args.plan_path or args.plan),retry=args.retry)
     elif args.operation=="rebuild-deltas":action_rebuild_deltas(Path(args.plan_path or args.plan))

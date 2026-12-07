@@ -105,6 +105,76 @@ class NativePlanTests(unittest.TestCase):
             self.assertEqual(Path(moved[0]).read_bytes(),b'partially written')
             self.assertEqual(Path(moved[1]).read_bytes(),b'untouched template copy')
 
+    def test_board_cleanup_preserves_the_original_write_error(self):
+        from market_rates.common import save
+        from scripts.excel_native import action_board
+        with TemporaryDirectory() as folder:
+            path = Path(folder)/'table-validation-plan.json'
+            save(path, {'report_template':'template.xlsx', 'report_output':'output.xlsx', 'histories':[]})
+            inputs = Mock()
+            inputs.close.side_effect = RuntimeError('cleanup failed')
+            with (
+                patch('scripts.excel_native.excel_app'),
+                patch('scripts.excel_native.open_book', return_value=inputs),
+                patch('scripts.excel_native.copied_book', side_effect=ValueError('original write error')),
+            ):
+                with self.assertRaisesRegex(ValueError, '^original write error$'):
+                    action_board(path)
+            inputs.close.assert_called_once()
+
+    def test_board_exit_classifies_only_connection_loss_as_retryable(self):
+        import os
+        from scripts.excel_native import CommandError, main
+        from aem import ae
+        command = Mock()
+        for code in (-609, -600):
+            error = CommandError(command, ([],{}), ae.MacOSError(code), None)
+            with (
+                patch('scripts.excel_native.action_board', side_effect=error),
+                patch('traceback.print_exc'),
+                patch('market_rates.failure_summary.record_failure') as diagnostic,
+            ):
+                self.assertEqual(main(['board','plan.json']), os.EX_TEMPFAIL)
+            self.assertIn(str(code), diagnostic.call_args.args[0])
+        error = CommandError(command, ([],{}), ae.MacOSError(-50), None)
+        with patch('scripts.excel_native.action_board', side_effect=error):
+            with self.assertRaises(CommandError):
+                main(['board','plan.json'])
+
+    def test_board_copy_retries_connection_loss_once_and_archives_partial_copies(self):
+        import os
+        from market_rates.common import save
+        from market_rates.failure_summary import StepFailure
+        from scripts.run_board_wide import write_board_copies
+        with TemporaryDirectory() as folder:
+            out = Path(folder)
+            report, rainbow = out/'report.xlsx', out/'rainbow.xlsx'
+            save(out/'table-validation-plan.json',
+                 {'report_output':str(report), 'rainbow_output':str(rainbow)})
+            report.write_bytes(b'previous interrupted copy')
+            state = {'completed':['报价输入']}
+
+            def run_writer(command, *, allowed, **kwargs):
+                self.assertFalse(report.exists())
+                self.assertFalse(rainbow.exists())
+                if allowed == (0, os.EX_TEMPFAIL):
+                    report.write_bytes(b'first retryable interruption')
+                    return os.EX_TEMPFAIL
+                self.assertEqual(allowed, (0,))
+                raise StepFailure('Excel副本', os.EX_TEMPFAIL, [])
+
+            with (
+                patch('scripts.run_board_wide.run_step', side_effect=run_writer) as attempted,
+                patch('scripts.run_board_wide.sleep') as delay,
+            ):
+                with self.assertRaises(StepFailure):
+                    write_board_copies(out, state, ['excel'], {})
+            self.assertEqual(attempted.call_count, 2)
+            delay.assert_called_once()
+            self.assertEqual(state['completed'], ['报价输入'])
+            self.assertEqual([Path(p).read_bytes() for p in state['interrupted_excel_copies']],
+                             [b'previous interrupted copy', b'first retryable interruption'])
+
     def test_cleanup_format_spans_cover_exact_updated_cells(self):
         from scripts.excel_native import contiguous_update_spans
         entries=[{'final_address': address} for address in ('E7','G7','F7','AA7','AB7','D4','D4')]

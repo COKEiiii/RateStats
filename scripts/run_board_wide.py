@@ -2,6 +2,7 @@
 import argparse,os,webbrowser
 from pathlib import Path
 from datetime import datetime
+from time import sleep
 from market_rates.common import load,save
 from market_rates.failure_summary import run_step
 from market_rates.board_wide_plan import plan,ROOT
@@ -24,6 +25,21 @@ def preserve_interrupted_excel_copies(out, plan_data):
         moved.append(str(target))
     return moved
 
+def write_board_copies(out, state, command, env):
+    plan_data = load(out/'table-validation-plan.json')
+    for attempt in range(2):
+        interrupted = preserve_interrupted_excel_copies(out, plan_data)
+        if interrupted:
+            state.setdefault('interrupted_excel_copies', []).extend(interrupted)
+            save(out/'workflow.json', state)
+        allowed = (0, os.EX_TEMPFAIL) if attempt == 0 else (0,)
+        code = run_step(command, cwd=ROOT, env=env, name='Excel副本', step='Excel副本', allowed=allowed)
+        if code == 0:
+            return
+        print('Excel 进程连接中断，稍后启动新的 Excel 实例重写挂牌副本。', flush=True)
+        sleep(2)
+
+
 def main():
     a=argparse.ArgumentParser();a.add_argument('--run');a.add_argument('--base-output');a.add_argument('--resume');a.add_argument('--no-open',action='store_true');args=a.parse_args();os.chdir(ROOT)
     if args.resume:
@@ -37,14 +53,14 @@ def main():
     try:
         if not args.resume:plan(source,out,base)
         state['status']='running';state.pop('error',None);save(out/'workflow.json',state);rt=runtimes()
+        env = prepare_environment()
         for label,cmd in [('报价输入',[rt['validation_python'],'-X','utf8','-m','scripts.build_board_inputs',str(out)]),('Excel副本',excel_command('board','-PlanPath',out/'table-validation-plan.json')),('保存后回读',[rt['validation_python'],'-X','utf8','-m','scripts.check_board_wide','--output',str(out)])]:
             if label not in state['completed']:
-                if label=='Excel副本':
-                    interrupted=preserve_interrupted_excel_copies(out,load(out/'table-validation-plan.json'))
-                    if interrupted:
-                        state.setdefault('interrupted_excel_copies',[]).extend(interrupted)
-                        save(out/'workflow.json',state)
-                run_step(cmd,cwd=ROOT,env=prepare_environment(),name=label,step=label);state['completed'].append(label);save(out/'workflow.json',state)
+                if label == 'Excel副本':
+                    write_board_copies(out, state, cmd, env)
+                else:
+                    run_step(cmd,cwd=ROOT,env=env,name=label,step=label)
+                state['completed'].append(label);save(out/'workflow.json',state)
         from scripts.finalize_board_rows import finalize
         if '合并同金额行及重建增幅公式' not in state['completed']:
             finalize(out);state['completed'].append('合并同金额行及重建增幅公式');save(out/'workflow.json',state)

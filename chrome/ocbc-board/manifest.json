@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "OCBC 挂牌补采",
+  "version": "1.0.0",
+  "description": "为 llm-auto 读取 OCBC 官网的公开挂牌报价。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu0kLtb7bGS7+7k1C18fLBuUbwejvJfzM5fbLzGe0uYvhlK4wwnSEF0syUFu+bkuaqzL/nqMivq4sE78G7TZ8Ps9FO810FFaF22ShcPVEYO7fZAPY46gDtWKguTCC2yn2CjU5uvqiVyJpYI957Y64LAxBtohkmI13pYmuaW2lORwBZkMNvG0b7+YKdOKfexggahQLEtPmQ1MRB+PaKzLh5yalR+eOH94agv05MmxM61wM+1buhTPDKxPXPORtgq0RlAuOg/OF43h249l2pbWQAZwCxgMNmWbfr5S6A4vY4uTlSE2hN3rMyegkC+iUPJFUMngnd0e8l2v0yqMBYu5CmQIDAQAB",
+  "permissions": ["nativeMessaging", "scripting"],
+  "host_permissions": ["https://www.ocbc.com/*"]
+}

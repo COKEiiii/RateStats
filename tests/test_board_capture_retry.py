@@ -7,7 +7,7 @@ from playwright.sync_api import TimeoutError as BrowserTimeout
 
 from market_rates.board_capture import BoardCapture
 from scripts.capture_board_repairs import open_bea_board
-from scripts.run_board_bulk import archive_interrupted_icbc_hlf
+from scripts.run_board_bulk import archive_interrupted_capture, archive_interrupted_icbc_hlf
 
 
 class BoardCaptureRetryTests(TestCase):
@@ -71,6 +71,17 @@ class BoardCaptureRetryTests(TestCase):
         archived = archive_interrupted_icbc_hlf(dest, work)
         self.assertEqual((archived / 'evidence' / evidence.name).read_bytes(), b'original evidence')
         self.assertFalse(dest.exists())
+        self.assertTrue(BoardCapture(dest).ev.is_dir())
+
+    def test_ocbc_archive_leaves_the_same_path_available_for_resume(self):
+        work = self.root / 'board'
+        dest = work / 'ocbc'
+        evidence = BoardCapture(dest).ev / 'ocbc-sgd.txt'
+        evidence.write_text('saved SGD table')
+        archive = archive_interrupted_capture(dest, work, 'ocbc')
+        self.assertEqual((archive / 'evidence' / evidence.name).read_text(), 'saved SGD table')
+        self.assertFalse(dest.exists())
+        self.assertIsNone(archive_interrupted_capture(dest, work, 'ocbc'))
         self.assertTrue(BoardCapture(dest).ev.is_dir())
 
     def test_bea_error_page_retries_registered_entry_in_a_new_page(self):

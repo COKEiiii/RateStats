@@ -51,7 +51,7 @@ def main():
         if name in state['completed']:return
         state['stage']=name;save(manifest,state)
         command=[sys.executable,'-X','utf8','-m',module,*argv]
-        bank='OCBC' if module=='scripts.capture_ocbc_board' else None
+        bank='OCBC' if module=='scripts.capture_ocbc_board' or name=='ocbc核验' else None
         operation='采集' if module.startswith('scripts.capture_') else '核验' if '核验' in name else None
         run_step(command,cwd=ROOT,env=os.environ,name=name,bank=bank,step=operation,
                  allowed=None if allow_failure else (0,))
@@ -72,7 +72,11 @@ def main():
             if name not in state['completed']:
                 archive_interrupted_capture(paths['repairs'],folder,'repairs')
             step(name,'scripts.capture_board_repairs','--discovery',paths['discovery'],'--out',paths['repairs'])
-        if 'ocbc' in paths:step('OCBC全币种挂牌','scripts.capture_ocbc_board','--out',paths['ocbc'])
+        if 'ocbc' in paths:
+            name='OCBC全币种挂牌'
+            if name not in state['completed']:
+                archive_interrupted_capture(paths['ocbc'],folder,'ocbc')
+            step(name,'scripts.capture_ocbc_board','--out',paths['ocbc'])
         if 'icbc-hlf' in paths:
             name='工行三币种及HLF挂牌'
             if name not in state['completed']:
@@ -81,7 +85,13 @@ def main():
         keys=['wave','extra']+(['repairs'] if modern else [])+(['ocbc'] if 'ocbc' in paths else [])+(['icbc-hlf'] if 'icbc-hlf' in paths else [])
         start_local_model(ROOT/'data/local-model/bulk-start.log')
         for key in keys:
-            step(key+'核验','scripts.verify_with_repair','--run',paths[key],allow_failure=True)
+            name=key+'核验'
+            if name not in state['completed']:
+                chrome_recovery = key == 'ocbc' and any(
+                    page.get('capture_origin') == 'chrome_extension'
+                    for page in load(Path(paths[key])/'run.json')['pages']
+                )
+                step(name,'scripts.verify_with_repair','--run',paths[key],allow_failure=not chrome_recovery)
             # Partial output was explicitly approved by the user. Every enrolled
             # section still requires complete text-to-source checks.
             if key+'已核实范围' not in state['completed']:

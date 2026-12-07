@@ -1,10 +1,13 @@
 from tests.fixtures import text_run
 from copy import deepcopy
+from pathlib import Path
 import unittest
+from unittest.mock import patch
 from market_rates.demo import offer
 from market_rates.extraction_contract import dates_in_quote
 from market_rates.multi_bank_extractor import bind_primary_terms,bound,parse_money,rate_value
 from market_rates.multi_bank_validation import matched_offers
+from scripts.run_three_bank_pilot import config_for
 
 class MultiBankTests(unittest.TestCase):
     def test_strict_upper_amount_preserves_fractional_dollar_boundary(self):
@@ -56,5 +59,62 @@ class MultiBankTests(unittest.TestCase):
     def test_compound_or_ambiguous_rates_rejected(self):
         for value in ['1.7% / 1.8%','up to 1.8%','1.8% cashback','NaN']:
             with self.assertRaises(ValueError):rate_value(value)
+
+
+class CimbTermsDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.bonus_url = 'https://www.cimb.com.sg/promotions/wwfd-i-promo.pdf'
+        self.wwfd_terms = 'https://www.cimb.com.sg/accounts/tnc-wwfd-2026.pdf'
+        self.links = {
+            'RHB': ['https://www.rhbgroup.com.sg/dam/jcr:terms/Fixed%20Deposit.pdf'],
+            'CIMB-product': ['https://www.cimb.com.sg/accounts/tnc-sgfd-2026.pdf', self.bonus_url],
+            'CIMB-wwfd': [self.wwfd_terms],
+            'CIMB-preferred': ['https://www.cimbpreferred.com.sg/promotions/ntp-fd.pdf'],
+        }
+
+    def sources(self):
+        def load(path):
+            if path == 'config/project.local.json':
+                return {'models': {}}
+            return {'links': [{'url': url} for url in self.links[Path(path).parent.name]]}
+
+        origins = {
+            'RHB': 'https://www.rhbgroup.com.sg/rates',
+            'CIMB': 'https://www.cimb.com.sg/rates',
+            'HLF': 'https://www.hlf.com.sg/rates',
+        }
+        with (
+            patch('scripts.run_three_bank_pilot.load', side_effect=load),
+            patch('scripts.run_three_bank_pilot.bank_link', side_effect=lambda links, bank, *_: {'url': origins[bank]}),
+            patch('market_rates.table_validation.sha', return_value='fixture'),
+        ):
+            config = config_for('links.xlsx')
+        return {source['id']: source for source in config['sources']}
+
+    def test_expired_bonus_left_on_other_product_page_does_not_block_capture(self):
+        sources = self.sources()
+        self.assertNotIn('wwfd-i-promo.pdf', sources)
+        self.assertEqual(sources['tnc-wwfd-2026.pdf']['urls'], [self.wwfd_terms])
+        self.assertEqual(sources['tnc-wwfd-2026.pdf']['product_ids'], ['cimb-wwfd-online'])
+
+    def test_bonus_link_from_wwfd_page_keeps_separate_terms_role(self):
+        self.links['CIMB-wwfd'].extend([self.bonus_url, self.bonus_url])
+        bonus = self.sources()['wwfd-i-promo.pdf']
+        self.assertEqual(bonus['urls'], [self.bonus_url])
+        self.assertEqual(bonus['product_ids'], ['cimb-wwfd-online'])
+        self.assertEqual(bonus['terms_role'], 'bonus')
+
+    def test_required_primary_terms_still_fail_when_missing(self):
+        self.links['CIMB-wwfd'].clear()
+        with self.assertRaisesRegex(ValueError, 'Missing official discovered link: tnc-wwfd-2026'):
+            self.sources()
+
+    def test_conflicting_bonus_links_still_require_review(self):
+        self.links['CIMB-wwfd'].extend([
+            self.bonus_url, 'https://www.cimb.com.sg/other/wwfd-i-promo.pdf',
+        ])
+        with self.assertRaisesRegex(ValueError, 'Ambiguous campaign links require review: wwfd-i-promo'):
+            self.sources()
+
 
 if __name__=='__main__':unittest.main()

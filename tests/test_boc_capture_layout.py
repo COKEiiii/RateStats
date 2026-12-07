@@ -1,11 +1,16 @@
 import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from scripts.run_expansion_bank_pilot import boc_capture_units
+from scripts import run_market_workflow
 from scripts.run_market_workflow import archive_failed_capture
 from market_rates.capture import _html_evidence
+from market_rates.common import load, save
+from market_rates.remaining_banks import BANKS
 from market_rates.source_inventory import BOC_SGD_BUNDLE, boc_bundle_inventory, boc_bundle_terms
 
 
@@ -104,6 +109,42 @@ class BocCaptureLayoutTests(unittest.TestCase):
 
 
 class CaptureResumeTests(unittest.TestCase):
+    def test_resume_recollects_old_failed_stage_before_merging(self):
+        with TemporaryDirectory() as folder:
+            work = Path(folder).resolve()
+            groups = ['SCB', 'RHB-CIMB-HLF', 'OCBC-HLB-SBI', 'UOB-ICBC-BOC']
+            failed = work / 'RHB-CIMB-HLF'
+            old_capture = {'errors': ['CIMB https://bank.example/terms.pdf: certificate error']}
+            for source in [*(work / group for group in groups),
+                           *(work / ('remaining-' + bank.replace(' ', '-')) for bank in BANKS)]:
+                source.mkdir()
+                save(source / 'run.json', old_capture if source == failed else {'errors': ['TERMS_REVIEW: pending']})
+                save(source / 'config.snapshot.json', {'expected_banks': [source.name]})
+            state = work / 'workflow.json'
+            save(state, dict(project=str(run_market_workflow.ROOT), mode='live', status='failed',
+                             stage='合并银行', completed=groups + list(BANKS) + ['公开来源状态']))
+
+            def recollect(argv, **_):
+                self.assertEqual(argv[-2:], ['--out', str(failed)])
+                self.assertFalse(failed.exists())
+                self.assertNotIn(failed.name, load(state)['completed'])
+                failed.mkdir()
+                save(failed / 'run.json', {'errors': []})
+                save(failed / 'config.snapshot.json', {'expected_banks': ['RHB', 'CIMB', 'HLF']})
+
+            with patch.object(sys, 'argv', ['run_market_workflow', '--resume', str(work), '--no-open']), \
+                 patch('market_rates.runtime.ensure_configuration'), \
+                 patch.object(run_market_workflow, 'start_local_model'), \
+                 patch('market_rates.coverage_status.public_inventory', return_value=[]), \
+                 patch.object(run_market_workflow, 'run_step', side_effect=recollect) as run_step, \
+                 patch.object(run_market_workflow, 'consolidate', side_effect=RuntimeError('test reached merge')):
+                with self.assertRaisesRegex(RuntimeError, 'test reached merge'):
+                    run_market_workflow.main()
+
+            run_step.assert_called_once()
+            self.assertIn(failed.name, load(state)['completed'])
+            self.assertEqual(load(next(work.glob(f'{failed.name}-failed-*')) / 'run.json'), old_capture)
+
     def test_failed_capture_archived_and_successful_batch_preserved(self):
         with TemporaryDirectory() as folder:
             work = Path(folder)

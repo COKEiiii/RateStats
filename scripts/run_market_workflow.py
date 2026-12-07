@@ -17,15 +17,19 @@ from scripts.platform_runtime import excel_command,prepare_environment,start_loc
 
 ROOT=Path(__file__).resolve().parents[1]
 
+def capture_needs_retry(folder):
+    run = folder / 'run.json'
+    return not run.exists() or any(
+        not error.startswith('TERMS_REVIEW:') for error in load(run).get('errors', [])
+    )
+
+
 def archive_failed_capture(folder,work):
     """Keep failed capture evidence and allow a fresh attempt on resume."""
     folder=Path(folder);work=Path(work)
     folder.resolve().relative_to(work.resolve())
     if folder.resolve().parent!=work.resolve():raise ValueError('Capture archive path outside workflow')
-    if not folder.exists():return None
-    run=folder/'run.json'
-    if run.exists() and not any(not e.startswith('TERMS_REVIEW:') for e in load(run).get('errors',[])):
-        return None
+    if not folder.exists() or not capture_needs_retry(folder):return None
     archived=work/(folder.name+'-failed-'+datetime.now().strftime('%H%M%S%f'))
     folder.rename(archived)
     return archived
@@ -61,8 +65,12 @@ def main():
         print(name,flush=True)
         run_step([str(x) for x in args],cwd=ROOT,env=env,name=name,log=work/(name+'.log'),
                  allowed=allowed,bank=bank,step=step)
-    def stage(key,fn):
-        if key in manifest['completed']:return
+    def stage(key,fn,*,capture_folder=None):
+        if key in manifest['completed']:
+            # A collector can exit normally with download errors in run.json.
+            if capture_folder is None or '合并银行' in manifest['completed'] or not capture_needs_retry(capture_folder):
+                return
+            manifest['completed'].remove(key)
         manifest.update(status='running',stage=key);manifest.pop('error',None);save(state,manifest);fn()
         manifest['completed'].append(key);save(state,manifest)
     try:
@@ -78,20 +86,16 @@ def main():
                     args=[sys.executable,'-X','utf8','-m',module,'--out',folder]
                     if (folder/'run.json').exists():args+=['--resume']
                     command(args,key+'采集与验证',bank='SCB' if key=='SCB' else None,step='采集与核验')
-                stage(key,collect)
+                stage(key,collect,capture_folder=folder)
             from market_rates.remaining_banks import BANKS
             for bank in BANKS:
                 folder=work/('remaining-'+bank.replace(' ','-'));source_folders.append(str(folder))
                 def collect_remaining(folder=folder,bank=bank):
-                    if folder.exists() and (not (folder/'run.json').exists() or any(not e.startswith('TERMS_REVIEW:') for e in load(folder/'run.json').get('errors',[]))):
-                        folder.resolve().relative_to(work.resolve())
-                        archived=work/(folder.name+'-failed-'+datetime.now().strftime('%H%M%S%f'))
-                        archived.resolve().relative_to(work.resolve())
-                        folder.rename(archived)
+                    archive_failed_capture(folder,work)
                     args=[sys.executable,'-X','utf8','-m','scripts.run_remaining_bank_pilot','--bank',bank,'--out',folder]
                     if (folder/'run.json').exists():args+=['--resume']
                     command(args,bank+'采集与验证',bank=bank,step='采集与核验')
-                stage(bank,collect_remaining)
+                stage(bank,collect_remaining,capture_folder=folder)
             public=work/'public-status'
             stage('公开来源状态',lambda:command([sys.executable,'-X','utf8','-m','scripts.collect_public_status','--out',public],'公开来源状态'))
             from market_rates.coverage_status import public_inventory

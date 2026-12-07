@@ -2,8 +2,48 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock, patch
 
-from market_rates.capture import _html_evidence
+from playwright.sync_api import Error
+
+from market_rates.capture import _download_pdf, _html_evidence
+
+
+class PdfDownloadTest(unittest.TestCase):
+    url = 'https://bank.example/terms.pdf'
+    domains = ['bank.example']
+
+    @patch('market_rates.capture.sys.platform', 'darwin')
+    @patch('market_rates.capture._macos_pdf_response')
+    def test_missing_issuer_uses_native_download(self, native):
+        request = Mock()
+        request.get.side_effect = Error('APIRequestContext.get: unable to verify the first certificate')
+        native.return_value = (200, '', b'%PDF terms')
+
+        self.assertEqual(_download_pdf(request, self.url, self.domains), (b'%PDF terms', self.url))
+        native.assert_called_once_with(self.url)
+
+    @patch('market_rates.capture.sys.platform', 'darwin')
+    @patch('market_rates.capture._macos_pdf_response')
+    def test_native_redirect_respects_registered_domains(self, native):
+        request = Mock()
+        request.get.side_effect = Error('unable to verify the first certificate')
+        native.return_value = (302, 'https://other.example/terms.pdf', b'')
+
+        with self.assertRaisesRegex(ValueError, 'left registered domain'):
+            _download_pdf(request, self.url, self.domains)
+        native.assert_called_once_with(self.url)
+        request.get.assert_called_once()
+
+    @patch('market_rates.capture.sys.platform', 'darwin')
+    @patch('market_rates.capture._macos_pdf_response')
+    def test_certificate_hostname_mismatch_stays_a_failure(self, native):
+        request = Mock()
+        request.get.side_effect = Error('certificate hostname mismatch')
+
+        with self.assertRaisesRegex(Error, 'hostname mismatch'):
+            _download_pdf(request, self.url, self.domains)
+        native.assert_not_called()
 
 
 class HtmlEvidenceTest(unittest.TestCase):
@@ -77,6 +117,39 @@ class HtmlEvidenceTest(unittest.TestCase):
                 self.assertEqual([u["table_row_range"] for u in expanded], [[2, 4], [4, 6], [6, 7]])
                 self.assertEqual(sum(text.count("month") + text.count("year") for text in texts), 5)
                 self.assertTrue(all("SGD500 to SGD20K" in text for text in texts))
+            finally:
+                browser.close()
+
+    def test_promotion_table_rowspans_preserve_each_tenor_and_terms(self):
+        from decimal import Decimal
+        from playwright.sync_api import sync_playwright
+        from market_rates.source_inventory import retail_source_slots
+
+        with TemporaryDirectory() as folder, sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                page.set_content('''<table id="rates">
+                    <thead><tr><th>Tenor</th><th>Deposit Amount</th><th>Interest Rate</th></tr></thead>
+                    <tbody>
+                      <tr><td>6-month</td><td rowspan="3">Minimum S$10,000</td><td rowspan="3">1.70% p.a.</td></tr>
+                      <tr><td>10-month</td></tr>
+                      <tr><td>12-month</td></tr>
+                      <tr><td>18-month</td><td>Minimum S$20,000</td><td>1.75% p.a.</td></tr>
+                      <tr><td colspan="3">Online placements are capped at S$999,999 per placement.</td></tr>
+                    </tbody></table>''')
+                unit = dict(selector="#rates", kind="rates", product_ids=["uob-sgd-promo"],
+                            expand_rowspans=True)
+                body, images, _, _, _ = _html_evidence(
+                    page, {"capture_units": [unit]}, Path(folder), "rowspan", 4)
+                slots = retail_source_slots("UOB", dict(unit, text=body))
+                self.assertEqual([(slot["tenor_value"], slot["rate_pct"]) for slot in slots],
+                                 [(6, Decimal("1.70")), (10, Decimal("1.70")),
+                                  (12, Decimal("1.70")), (18, Decimal("1.75"))])
+                self.assertEqual([slot["amount_min"] for slot in slots], [10000, 10000, 10000, 20000])
+                self.assertIn("10-month\tMinimum S$10,000\t1.70% p.a.", body)
+                self.assertEqual(body.count("Online placements are capped at S$999,999 per placement."), 1)
+                self.assertEqual(len(images), 1)
             finally:
                 browser.close()
 

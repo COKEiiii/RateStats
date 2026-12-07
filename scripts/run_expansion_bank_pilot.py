@@ -94,7 +94,10 @@ def configuration(links,out):
                         return dict(id=key,bank=bank,enabled=True,urls=[u],domains=domains,max_depth=0,max_pages=1,product_ids=[pid],**extra)
                     def unit(selector,product=pid,kind='rates'):return dict(selector=selector,product_ids=[product],kind=kind)
                     if bank=='UOB':
-                        cfg['sources'].append(source('UOB-rates',url,capture_units=[unit('#rates.uob-adaptive-table .desktop-table-container')],settle_ms=1500,dismiss_selectors=['.dy-custom-close-btn:visible']))
+                        rates = unit('#rates.uob-adaptive-table .desktop-table-container table')
+                        rates['expand_rowspans'] = True
+                        cfg['sources'].append(source('UOB-rates',url,capture_units=[rates],settle_ms=1500,
+                                                     dismiss_selectors=['.dy-custom-close-btn:visible']))
                         for tenor in [6,10,12]:
                             urls=list(dict.fromkeys(v['url'] for v in refs if v['text'].strip()==f'{tenor}-month Promotional Interest Rate'))
                             if len(urls)!=1:raise ValueError('Missing/ambiguous UOB terms')

@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 from market_rates.common import load, save, digest
 from market_rates.link_registry import bank_link
+from market_rates.failure_summary import bank_step
 from market_rates.capture import capture_sources
 from market_rates.pipeline import check_evidence, evidence_index, evaluate
 from market_rates.model_adapter import preflight, extract
@@ -43,26 +44,40 @@ def config_for(links,discovery_dir='runs/three-bank-discovery'):
         source('HLF','hlf-d32',url('HLF'),[unit('#promo1','hlf-branch-promo'),unit('#promo2','hlf-digital-promo')])]
     c['sources'][1]['expand_selectors']=['text=Accept and Close']
     # Discovered links are read from archived official pages, not generated from dates.
-    def discovered(directory, pattern):
-        found = list(dict.fromkeys(l['url'] for l in load(Path(discovery_dir)/directory/'inspection.json')['links'] if pattern in l['url']))
-        if not found: raise ValueError('Missing official discovered link: '+pattern)
-        if len(found)>1:raise ValueError('Ambiguous campaign links require review: '+pattern)
-        return found[0]
+    def discovered(directory, filename, *, required=True):
+        links = load(Path(discovery_dir) / directory / 'inspection.json')['links']
+        found = list(dict.fromkeys(link['url'] for link in links
+                                   if urlsplit(link['url']).path.endswith('/' + filename)))
+        if len(found) > 1:
+            raise ValueError('Ambiguous campaign links require review: ' + filename)
+        if not found and required:
+            raise ValueError('Missing official discovered link: ' + filename)
+        return found[0] if found else None
     # The main promotional anchor includes a broken /rhb/dam alias. The separate
     # Terms & Conditions section links the actual /dam resource; preserve both in discovery.
     rhb_links=list(dict.fromkeys(l['url'] for l in load(Path(discovery_dir)/'RHB/inspection.json')['links'] if '/dam/jcr:' in l['url'] and '/rhb/dam' not in l['url'] and 'Fixed%20Deposit' in l['url']))
     if len(rhb_links)!=1:raise ValueError('RHB campaign PDF link changed or is ambiguous')
     rhb=rhb_links[0]
     c['sources'].append(source('RHB','rhb-promo-terms',rhb,products=['rhb-sgd-promo']))
-    for directory,pattern,ids in [
-        ('CIMB-product','tnc-sgfd-2026.pdf',['cimb-sgd-online']),
-        ('CIMB-wwfd','tnc-wwfd-2026.pdf',['cimb-wwfd-online']),
-        ('CIMB-wwfd','wwfd-i-promo.pdf',['cimb-wwfd-online']),
-        ('CIMB-preferred','ntp-fd.pdf',['cimb-preferred-welcome'])]:
-        s=source('CIMB',pattern,discovered(directory,pattern),products=ids)
-        if pattern=='wwfd-i-promo.pdf':s['terms_role']='bonus'
-        if pattern=='ntp-fd.pdf': s['pdf_rates']=True
-        c['sources'].append(s)
+    with bank_step('CIMB', '采集', business='新元定存促销'):
+        for directory, filename, product in [
+            ('CIMB-product', 'tnc-sgfd-2026.pdf', 'cimb-sgd-online'),
+            ('CIMB-wwfd', 'tnc-wwfd-2026.pdf', 'cimb-wwfd-online'),
+            ('CIMB-wwfd', 'wwfd-i-promo.pdf', 'cimb-wwfd-online'),
+            ('CIMB-preferred', 'ntp-fd.pdf', 'cimb-preferred-welcome'),
+        ]:
+            # The WWFD-i product page can withdraw the separate cash bonus.
+            # Another product page can still link to the expired PDF.
+            is_bonus = filename == 'wwfd-i-promo.pdf'
+            terms_url = discovered(directory, filename, required=not is_bonus)
+            if terms_url is None:
+                continue
+            terms = source('CIMB', filename, terms_url, products=[product])
+            if is_bonus:
+                terms['terms_role'] = 'bonus'
+            if product == 'cimb-preferred-welcome':
+                terms['pdf_rates'] = True
+            c['sources'].append(terms)
     c['pdf_rate_products'] = ['cimb-preferred-welcome']
     c['pdf_rate_pages'] = {'cimb-preferred-welcome':[1]}
     c['pilot'] = dict(no_publication=True,scope='RHB campaign; CIMB online FD, WWFD-i and welcome campaign; HLF two promotions',

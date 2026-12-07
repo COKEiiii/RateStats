@@ -330,6 +330,12 @@ def extract(lane,pages,evidence_dir,config,as_of):
                        'Copy only the nominal 年利率 column, with one row per printed tenor. '
                        '有效年利率 is the effective rate, never an extra row. '
                        'The shared minimum in the first row applies to the remaining tenors.')
+        if kind == 'rates' and u['product_ids'] == ['cimb-sgd-online']:
+            schema['properties']['rows']['items']['properties']['audience']['enum'] = [
+                'personal', 'preferred', 'private',
+            ]
+            prompt += ('\nCIMB customer columns: Personal Banking => personal; Preferred Banking => preferred; '
+                       'Private Wealth Banking => private. Transcribe every printed tenor and customer cell.')
         if kind=='rates' and bank=='HSBC':
             prompt+='\nHSBC segment labels: Premier Elite => premier_elite; Premier with wealth holdings or FX engaged => premier_wealth; Premier without wealth holdings => premier_standard; Personal Banking => personal. Preserve the complete printed segment in qualifier. Do not infer deposit amount or currency when absent from this unit.'
         if kind=='rates' and bank=='Maybank' and u['product_ids']==['maybank-sgd-bundle']:

@@ -4,6 +4,9 @@ from market_rates.browser_wait import PAGE_LOAD_TIMEOUT_MS, CONTENT_TIMEOUT_MS, 
 
 import hashlib
 import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse, urljoin, urldefrag
@@ -42,11 +45,39 @@ def _section_text(text, section):
     return result,lines[first].strip(),lines[last].strip()
 
 
+def _table_text_with_rowspans(table):
+    """Carry each printed cell through the rows its HTML rowspan covers."""
+    groups = table.evaluate("""table => [table.tHead, ...table.tBodies, table.tFoot]
+        .filter(Boolean)
+        .map(group => [...group.rows].map(row =>
+            [...row.cells].map(cell => [cell.innerText.trim(), cell.rowSpan, cell.colSpan])))""")
+    lines = []
+    for group in groups:
+        grid = [{} for _ in group]
+        for index, cells in enumerate(group):
+            column = 0
+            for value, rowspan, colspan in cells:
+                while column in grid[index]:
+                    column += 1
+                end = min(index + rowspan, len(group)) if rowspan else len(group)
+                for row in grid[index:end]:
+                    for offset in range(colspan):
+                        target = column + offset
+                        if target in row:
+                            raise ValueError('Overlapping cells in captured rate table')
+                        row[target] = value if offset == 0 else ''
+                column += colspan
+        lines.extend('\t'.join(row[column] for column in sorted(row)) for row in grid)
+    return '\n'.join(lines).strip()
+
+
 def _unit_text(nodes, unit):
     texts=[];cut=None
     for node in nodes:
         text=node.inner_text().strip()
-        if unit.get('table_grid'):
+        if unit.get('expand_rowspans'):
+            text = _table_text_with_rowspans(node)
+        elif unit.get('table_grid'):
             rows=node.evaluate("t=>[...t.rows].map(r=>[...r.cells].map(c=>c.innerText.trim()).filter(Boolean)).filter(r=>r.length)")
             if unit.get('table_row_range'):
                 first,last=unit['table_row_range']
@@ -149,6 +180,53 @@ def _html_evidence(page,source,out,page_id,max_tiles):
     return '\n\n'.join(texts),images,texts,unit_images,units
 
 
+def _macos_pdf_response(url):
+    # SecureTransport can complete a server's incomplete certificate chain.
+    # Leave redirects to the caller so the bank's domain allowlist still applies.
+    with TemporaryDirectory() as directory:
+        body_path = Path(directory) / 'attachment'
+        result = subprocess.run([
+            '/usr/bin/curl', '--disable', '--silent', '--show-error', '--globoff',
+            '--proto', '=https', '--max-time', str(PAGE_LOAD_TIMEOUT_MS / 1000),
+            '--output', str(body_path), '--write-out', '%{http_code}\n%{redirect_url}', url,
+        ], capture_output=True, text=True, timeout=PAGE_LOAD_TIMEOUT_MS / 1000 + 5)
+        if result.returncode:
+            raise ValueError(f'macOS PDF download failed: {result.stderr.strip()}')
+        status, _, location = result.stdout.partition('\n')
+        return int(status), location, body_path.read_bytes() if status == '200' else b''
+
+
+def _pdf_response(request, url):
+    from playwright.sync_api import Error
+
+    try:
+        response = request.get(url, timeout=PAGE_LOAD_TIMEOUT_MS, max_redirects=0)
+    except Error as exc:
+        missing_issuer = ('unable to verify the first certificate', 'unable to get local issuer certificate')
+        if sys.platform != 'darwin' or urlparse(url).scheme != 'https' or not any(
+            message in str(exc) for message in missing_issuer
+        ):
+            raise
+        return _macos_pdf_response(url)
+    return response.status, response.headers.get('location', ''), response.body() if response.status == 200 else b''
+
+
+def _download_pdf(request, url, domains):
+    for redirects in range(4):
+        status, location, data = _pdf_response(request, url)
+        if status not in (301, 302, 303, 307, 308) or redirects == 3:
+            break
+        target = urljoin(url, location)
+        if not allowed(target, domains) or target == url:
+            raise ValueError('PDF redirect left registered domain or looped')
+        url = target
+    if status != 200:
+        raise ValueError(f'PDF HTTP {status}')
+    if not data.startswith(b'%PDF'):
+        raise ValueError('附件不是PDF')
+    return data, url
+
+
 def capture_sources(config, out):
     try:
         from playwright.sync_api import sync_playwright
@@ -195,18 +273,7 @@ def capture_sources(config, out):
                             # PDF attachment uses browser request, preserving the same session.
                             if urlparse(url).path.lower().endswith(".pdf"):
                                 import pymupdf
-                                response = context.request.get(url, timeout=PAGE_LOAD_TIMEOUT_MS, max_redirects=0)
-                                pdf_url=url
-                                for _ in range(3):
-                                    if response.status not in (301,302,303,307,308):break
-                                    target=urljoin(pdf_url,response.headers.get('location',''))
-                                    if not allowed(target,domains) or target==pdf_url:raise ValueError('PDF redirect left registered domain or looped')
-                                    pdf_url=target;response=context.request.get(pdf_url,timeout=PAGE_LOAD_TIMEOUT_MS,max_redirects=0)
-                                if response.status != 200:
-                                    raise ValueError(f"PDF HTTP {response.status}")
-                                data = response.body()
-                                if not data.startswith(b"%PDF"):
-                                    raise ValueError("附件不是PDF")
+                                data, pdf_url = _download_pdf(context.request, url, domains)
                                 (out / f"{page_id}.pdf").write_bytes(data)
                                 doc = pymupdf.open(stream=data, filetype="pdf")
                                 if len(doc) > config.get("max_pdf_pages", 30):

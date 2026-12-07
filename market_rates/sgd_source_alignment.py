@@ -119,37 +119,25 @@ def align_tables(offers,terms,pages,lane):
     cimb=[r for r in offers if r['product_id']=='cimb-sgd-online']
     if units or cimb:
         if len(units)!=1:raise ValueError('CIMB needs one unambiguous own-text rate table')
-        page,unit=units[0];text=unit['text'];grid={}
-        headings=re.findall(r'\b(PERSONAL|PREFERRED)\s+BANKING\b',text,re.I)
-        if len(headings)!=2 or {h.lower() for h in headings}!={'personal','preferred'}:
-            raise ValueError('CIMB customer columns missing or ambiguous')
-        for m in re.finditer(r'(\d+)\s+Months?\s+([\d.]+)\s+([\d.]+)(?=\s|$)',text,re.I):
-            for audience,rate in zip([h.lower() for h in headings],m.groups()[1:]):
-                key=(int(m[1]),audience)
-                if key in grid:raise ValueError('Duplicate CIMB tenor row')
-                grid[key]=(str(Decimal(rate).normalize()),m[0])
-        # CIMB's HTML table can extract cleanly while a small local model swaps
-        # a continuation cell onto the wrong tenor (or omits that cell). The
-        # captured, page-bound table is the authoritative grid, so rebuild this
-        # product's tenor/audience/rate slots from it instead of rejecting an
-        # otherwise complete bank batch. Keep the model's audience templates
-        # for the non-grid terms and conditions, and require one template for
-        # each audience printed by the source.
-        templates={audience:next((r for r in cimb if r['audience']==audience),None)
-                   for audience in {h.lower() for h in headings}}
-        if not grid or any(template is None for template in templates.values()):
+        from .source_inventory import cimb_online_grid
+
+        page, unit = units[0]
+        grid = cimb_online_grid(unit['text'])
+        templates = {}
+        for row in cimb:
+            templates.setdefault(row['audience'], row)
+        if any(audience not in templates for _, audience in grid):
             raise ValueError('CIMB source table or audience extraction is incomplete')
-        rebuilt=[]
-        audience_order=[h.lower() for h in headings]
-        for (tenor,audience),(rate,quote) in sorted(grid.items(),key=lambda item:(item[0][0],audience_order.index(item[0][1]))):
-            row=deepcopy(templates[audience])
-            row.update(tenor_value=tenor,tenor_unit='M',audience=audience,rate_pct=rate)
-            row['evidence']=[e for e in row['evidence'] if e['page_id']!=page['id']]
-            row['evidence'].append(dict(page_id=page['id'],quote=quote,
-                                        locator='source table row / '+audience))
+        # Use the captured grid for tenure and rate. Preserve model terms from
+        # the matching customer segment when the model misplaced a rate cell.
+        rebuilt = []
+        for (tenor, audience), (rate, quote) in sorted(grid.items(), key=lambda cell: cell[0][0]):
+            row = deepcopy(templates[audience])
+            row.update(tenor_value=tenor, tenor_unit='M', rate_pct=str(rate.normalize()))
+            row['evidence'] = [e for e in row['evidence'] if e['page_id'] != page['id']]
+            row['evidence'].append(dict(page_id=page['id'], quote=quote,
+                                        locator='source table row / ' + audience))
             rebuilt.append(row)
-        if len(rebuilt)!=len(grid):
-            raise ValueError('CIMB source table did not produce unique customer/tenor slots')
         changes.append(dict(bank='CIMB',product_id='cimb-sgd-online',field='source_table_grid',
                             before=len(cimb),after=len(rebuilt),lane=lane,
                             source='captured own-text rate table'))
@@ -159,14 +147,6 @@ def align_tables(offers,terms,pages,lane):
             if row['audience']!='private':
                 changes.append(dict(product=row['product_id'],field='audience',before=row['audience'],after='private',lane=lane,source='own private investment bundle product category'))
             row['audience']='private'
-        if row['product_id']=='cimb-sgd-online' and lane=='llm':
-            key=(row['tenor_value'],row['audience'])
-            if row['tenor_unit']!='M' or key not in grid:raise ValueError('CIMB rate row association missing')
-            rate,quote=grid[key]
-            if row['rate_pct']!=rate:
-                changes.append(dict(product=row['product_id'],tenor=row['tenor_value'],audience=row['audience'],field='rate_pct',before=row['rate_pct'],after=rate,lane=lane,source='own captured text grid'))
-                row['rate_pct']=rate
-                row['evidence'].append(dict(page_id=page['id'],quote=quote,locator='source table row / '+row['audience']))
         if row['bank']=='HLF':
             own=[t for t in terms if t['product_id']==row['product_id'] and t['page_id']==row['evidence'][0]['page_id']]
             matches=[]

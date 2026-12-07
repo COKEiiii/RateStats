@@ -152,6 +152,32 @@ def singfinance_inventory(text):
     return out
 
 
+def cimb_online_grid(text):
+    """Bind the SGD online rate columns in the order printed by CIMB."""
+    labels = {'personal': 'personal', 'preferred': 'preferred', 'private wealth': 'private'}
+    tenors = list(re.finditer(r'\b(\d+)\s+months?\b', text, re.I))
+    if not tenors:
+        raise ValueError('CIMB online rate rows missing')
+    header = text[:tenors[0].start()]
+    headings = re.findall(r'\b(personal|preferred|private\s+wealth)\s+banking\b', header, re.I)
+    audiences = [labels[' '.join(heading.lower().split())] for heading in headings]
+    if len(audiences) != len(set(audiences)) or not {'personal', 'preferred'} <= set(audiences):
+        raise ValueError('CIMB customer columns missing or ambiguous')
+    grid = {}
+    for index, tenor in enumerate(tenors):
+        end = tenors[index + 1].start() if index + 1 < len(tenors) else len(text)
+        cells = text[tenor.end():end].split()
+        if len(cells) != len(audiences) or any(not re.fullmatch(r'\d+(?:\.\d+)?', cell) for cell in cells):
+            raise ValueError('CIMB online rate row does not match printed customer columns: ' + tenor[0])
+        months = int(tenor[1])
+        if (months, audiences[0]) in grid:
+            raise ValueError('Duplicate CIMB tenor row')
+        quote = text[tenor.start():end].strip()
+        for audience, cell in zip(audiences, cells):
+            grid[months, audience] = (Decimal(cell), quote)
+    return grid
+
+
 def verify_source_inventory(offers,pages):
     """Literal cell counts are independent of model-declared coverage.
 
@@ -190,6 +216,10 @@ def verify_source_inventory(offers,pages):
             if not rates:raise ValueError('Source rate inventory unreadable: '+page['bank']+' '+str(unit['product_ids']))
             if len(unit['product_ids'])!=1:raise ValueError('Rate inventory requires a product-bound unit')
             key=(page['bank'],unit['product_ids'][0]);products.setdefault(key,[]).extend(rates)
+            if key == ('CIMB', 'cimb-sgd-online'):
+                grid = cimb_online_grid(text)
+                associations.setdefault(key, []).extend(
+                    (tenor, audience, rate) for (tenor, audience), (rate, _) in grid.items())
             if page['bank']=='HSBC':
                 segment=('premier_elite' if 'Premier Elite' in text else 'premier_wealth' if 'with wealth holdings' in text else
                          'premier_standard' if 'without wealth holdings' in text else 'personal' if 'Personal Banking' in text else None)
@@ -243,7 +273,8 @@ def retail_source_slots(bank,unit):
         else:
             m=re.search(r'Minimum\s+S\$([\d,]+)',text,re.I)
             if not m:raise ValueError('UOB minimum placement header missing')
-            for n,rate in re.findall(r'(\d+)-month\s+(?:Minimum\s+S\$[\d,]+\s+)?(\d+\.\d+)%',text,re.I):add(n,rate,amount_min=money(m[1]))
+            for n,minimum,rate in re.findall(r'(\d+)-month\s+(?:Minimum\s+S\$([\d,]+)\s+)?(\d+\.\d+)%',text,re.I):
+                add(n,rate,amount_min=money(minimum or m[1]))
     elif bank=='Maybank' and pid=='maybank-sgd-standalone':
         m=re.search(r'Minimum placement of S\$([\d,]+)',text,re.I)
         if not m:raise ValueError('Maybank standalone minimum missing')

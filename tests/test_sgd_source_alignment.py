@@ -1,5 +1,6 @@
 import unittest
 from market_rates.sgd_source_alignment import align_tables
+from market_rates.source_inventory import verify_source_inventory
 
 class AlignmentTests(unittest.TestCase):
     def test_icbc_own_grid_recovers_year_and_missing_tiers(self):
@@ -17,20 +18,54 @@ class AlignmentTests(unittest.TestCase):
         self.assertEqual(parse_money('S$2.5k'),'2500.0')
         with self.assertRaises(ValueError):parse_money('20KB')
 
-    def test_cimb_uses_row_and_customer_column(self):
-        row=dict(bank='CIMB',product_id='cimb-sgd-online',tenor_value=6,tenor_unit='M',audience='preferred',rate_pct='1.4',evidence=[])
-        pages=[dict(id='p',units=[dict(kind='rates',product_ids=['cimb-sgd-online'],text='PERSONAL BANKING\nPREFERRED BANKING\n3 Months\t1.35\t1.40\n6 Months\n1.75\n1.80')])]
-        rows=[dict(row,tenor_value=t,audience=a,rate_pct=rate,evidence=[]) for t,a,rate in [(3,'personal','1.35'),(3,'preferred','1.4'),(6,'personal','1.75')]]+[row]
-        self.assertEqual(len(align_tables(rows,[],pages,'llm')),1);self.assertEqual(row['rate_pct'],'1.8')
-        for incomplete in (rows[:-1],[],rows+[dict(row)]):
-            with self.assertRaisesRegex(ValueError,'coverage mismatch'):align_tables(incomplete,[],pages,'llm')
-        with self.assertRaises(ValueError):align_tables([row],[],pages,'vlm')
+    def cimb_unit(self, text):
+        return [dict(id='p', bank='CIMB',
+                     units=[dict(kind='rates', product_ids=['cimb-sgd-online'], text=text)])]
+
+    def cimb_model_rows(self, audiences):
+        return [
+            dict(bank='CIMB', product_id='cimb-sgd-online', tenor_value=3, tenor_unit='M',
+                 audience=audience, rate_pct='1', evidence=[])
+            for audience in audiences
+        ]
+
+    def test_cimb_recovers_misplaced_or_omitted_cells_using_the_own_table(self):
+        pages = self.cimb_unit(
+            'PERSONAL BANKING\nPREFERRED BANKING\n3 Months\t1.35\t1.40\n6 Months\n1.75\n1.80')
+        rows = self.cimb_model_rows(['personal', 'preferred'])
+        self.assertEqual(len(align_tables(rows, [], pages, 'llm')), 1)
+        self.assertEqual(
+            {(r['tenor_value'], r['audience']): r['rate_pct'] for r in rows},
+            {(3, 'personal'): '1.35', (3, 'preferred'): '1.4',
+             (6, 'personal'): '1.75', (6, 'preferred'): '1.8'},
+        )
+        for incomplete in (self.cimb_model_rows(['personal']), []):
+            with self.assertRaisesRegex(ValueError, 'audience extraction is incomplete'):
+                align_tables(incomplete, [], pages, 'llm')
+        with self.assertRaises(ValueError):
+            align_tables(rows, [], pages, 'vlm')
 
     def test_cimb_reordered_customer_columns_use_printed_headings(self):
-        rows=[dict(bank='CIMB',product_id='cimb-sgd-online',tenor_value=6,tenor_unit='M',audience=a,rate_pct='1',evidence=[]) for a in ['personal','preferred']]
-        pages=[dict(id='p',units=[dict(kind='rates',product_ids=['cimb-sgd-online'],text='PREFERRED BANKING\nPERSONAL BANKING\n6 Months\t1.80\t1.75')])]
-        align_tables(rows,[],pages,'llm')
-        self.assertEqual([r['rate_pct'] for r in rows],['1.75','1.8'])
+        rows = self.cimb_model_rows(['personal', 'preferred'])
+        pages = self.cimb_unit('PREFERRED BANKING\nPERSONAL BANKING\n6 Months\t1.80\t1.75')
+        align_tables(rows, [], pages, 'llm')
+        self.assertEqual({r['audience']: r['rate_pct'] for r in rows},
+                         {'personal': '1.75', 'preferred': '1.8'})
+
+    def test_cimb_private_wealth_is_checked_as_a_separate_customer_column(self):
+        text = ('PERSONAL BANKING\nPREFERRED BANKING\nPRIVATE WEALTH BANKING\n'
+                '3 Months\t1.35\t1.40\t1.45\n6 Months\n2.20\n2.25\t2.30')
+        pages = self.cimb_unit(text)
+        rows = self.cimb_model_rows(['personal', 'preferred', 'private'])
+        align_tables(rows, [], pages, 'llm')
+        self.assertEqual([(r['tenor_value'], r['rate_pct']) for r in rows if r['audience'] == 'private'],
+                         [(3, '1.45'), (6, '2.3')])
+        self.assertEqual(verify_source_inventory(rows, pages)[0]['verified'], 6)
+        rows[1]['audience'], rows[2]['audience'] = rows[2]['audience'], rows[1]['audience']
+        with self.assertRaisesRegex(ValueError, 'tenor/audience/rate association mismatch'):
+            verify_source_inventory(rows, pages)
+        with self.assertRaisesRegex(ValueError, 'does not match printed customer columns'):
+            align_tables(rows, [], self.cimb_unit(text.replace('PRIVATE WEALTH', 'PREMIER')), 'llm')
 
     def test_hlf_bound_comes_from_own_text_transcript(self):
         row=dict(bank='HLF',product_id='hlf-branch-promo',tenor_value=9,amount_min='20000',amount_max=None,max_inclusive=False,rate_pct='1.55',evidence=[dict(page_id='p')])

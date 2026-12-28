@@ -9,7 +9,7 @@ from market_rates.common import load,save
 from market_rates.runtime import ROOT,ensure_configuration,bank_links
 from scripts.platform_runtime import excel_command,prepare_environment
 
-def check(*,browser=True,excel=True,model=True):
+def check(*,browser=True,excel=True,model=True,workbook_paths=None):
     ensure_configuration();checks=[]
     def test(name,fn):
         try:result=fn();checks.append(dict(name=name,passed=True,details=result))
@@ -24,7 +24,7 @@ def check(*,browser=True,excel=True,model=True):
         from market_rates.delivery import prepare_templates
         from market_rates.runtime import project_path
         from market_rates.report_xml import Book
-        selected=configuration()
+        selected=workbook_paths if workbook_paths is not None else configuration()
         # Latest mode may use defaults only before the first completed run.
         report=selected.get('report') or str(ROOT/'inputs/baseline-report.xlsx')
         rainbow=selected.get('rainbow') or str(ROOT/'inputs/baseline-rainbow.xlsx')

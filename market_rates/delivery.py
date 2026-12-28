@@ -3,7 +3,6 @@ from pathlib import Path
 from decimal import Decimal
 import re
 import shutil
-import subprocess
 import tempfile
 
 from .common import load, save
@@ -11,7 +10,7 @@ from .table_validation import sha
 from .report_xml import Book, M, address
 from .report_format import format_report, infer_date
 from .rainbow_format import format_rainbow, SGD_PROMO_POLICY
-from scripts.platform_runtime import excel_command,prepare_environment
+from scripts.platform_runtime import excel_command,prepare_environment,retry_excel_write
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / 'config/format-templates.local.json'
@@ -33,19 +32,37 @@ def find_stale_sgd_quotes(path, as_of):
 
 
 def clear_stale_sgd_quotes(path, as_of):
-    """Use native Excel to remove prior-date quotes from the delivery copy only."""
+    """Apply native recalculation to an isolated copy before committing it."""
+    from .failure_summary import run_step
+    path = Path(path).resolve()
     removed = find_stale_sgd_quotes(path, as_of)
-    if removed:
-        manifest=path.parent/'stale-sgd-removal.json'
-        save(manifest,{'workbook':str(path.resolve()),'as_of':as_of.isoformat(),
-                       'cells':removed,'input_sha256':sha(path)})
-        subprocess.run(excel_command('scrub-sgd','--Manifest',manifest),
-                       check=True,env=prepare_environment())
-        result=load(manifest)
-        if result.get('status')!='complete' or sha(path)!=result.get('output_sha256'):
-            raise ValueError('SGD old-date quote removal did not save cleanly')
-        if find_stale_sgd_quotes(path,as_of):
-            raise ValueError('SGD old-date quote remains after native Excel removal')
+    if not removed:
+        return []
+    input_hash = sha(path)
+
+    def scrub(allowed):
+        with tempfile.TemporaryDirectory(prefix='.stale-sgd-', dir=path.parent) as directory:
+            working = Path(directory)/'cleanup.xlsx'
+            manifest = Path(directory)/'cleanup.json'
+            shutil.copy2(path, working)
+            if sha(working) != input_hash:
+                raise ValueError('调整前的 SGD 交付文件已改变')
+            save(manifest, {'workbook': str(working), 'as_of': as_of.isoformat(),
+                            'cells': removed, 'input_sha256': input_hash})
+            command = excel_command('scrub-sgd','--Manifest',manifest)
+            code = run_step(command, cwd=ROOT, env=prepare_environment(),
+                            name='清理旧日期 SGD 报价', allowed=allowed)
+            if code == 0:
+                result = load(manifest)
+                if result.get('status') != 'complete' or sha(working) != result.get('output_sha256'):
+                    raise ValueError('SGD old-date quote removal did not save cleanly')
+                if find_stale_sgd_quotes(working, as_of) or sha(path) != input_hash:
+                    raise ValueError('SGD old-date cleanup could not verify the output or input')
+                working.replace(path)
+                save(path.parent/'stale-sgd-removal.json', {**result, 'workbook': str(path)})
+            return code
+
+    retry_excel_write(scrub, delay_seconds=15)
     return removed
 
 
@@ -54,8 +71,10 @@ def validate_native_books(files, staging):
     manifest=Path(staging)/'native-open-input.json'
     result_path=Path(staging)/'native-open-check.json'
     save(manifest,{'files':{k:str(v) for k,v in files.items()}})
-    subprocess.run(excel_command('check-delivery','--Manifest',manifest,'--Out',result_path),
-                   check=True,env=prepare_environment())
+    from .failure_summary import run_step
+    command = excel_command('check-delivery','--Manifest',manifest,'--Out',result_path)
+    retry_excel_write(lambda allowed: run_step(command, cwd=ROOT, env=prepare_environment(),
+                                                name='Excel 原生打开检查', allowed=allowed), delay_seconds=15)
     result=load(result_path)
     if not result.get('passed'):
         raise ValueError('交付文件未通过 Excel 原生打开检查')
@@ -125,7 +144,7 @@ def verify_delivery(output):
 
 
 def publish_four(report, rainbow, templates, output, *, project_root=ROOT,
-                 started_at=None, previous_path=None):
+                 started_at=None, previous_path=None, expected_previous_date=None):
     """An unsuccessful formatter never exposes a partially complete delivery.
 
     Existing completed delivery is reusable only if its input/output hashes
@@ -141,6 +160,8 @@ def publish_four(report, rainbow, templates, output, *, project_root=ROOT,
               'comparison_mode':'latest_two_columns',
               'rainbow_sgd_policy':SGD_PROMO_POLICY,
               'template_hashes': {k: sha(templates[k]) for k in ('report', 'rainbow')}}
+    if expected_previous_date is not None:
+        inputs['expected_previous_date']=expected_previous_date
     if output.exists():
         if not receipt.exists():
             raise FileExistsError('输出目录已存在但没有完整交付记录：' + str(output))
@@ -154,41 +175,61 @@ def publish_four(report, rainbow, templates, output, *, project_root=ROOT,
              'formatted_report': prefix + '_格式对齐_调研.xlsx',
              'formatted_rainbow': prefix + '_格式对齐_彩虹表.xlsx'}
     output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='.four-workbooks-', dir=output.parent) as tmp:
-        staging = Path(tmp) / 'delivery'
-        staging.mkdir()
-        paths = {k: staging / name for k, name in names.items()}
-        shutil.copy2(report, paths['raw_report'])
-        shutil.copy2(rainbow, paths['raw_rainbow'])
-        from .rainbow_borders import fix_sgd_bank_borders
-        fix_sgd_bank_borders(paths['raw_rainbow'])
-        stale_sgd_quotes = clear_stale_sgd_quotes(paths['raw_rainbow'], as_of)
-        report_audit = format_report(report, templates['report'], paths['formatted_report'])
-        rainbow_audit = format_rainbow(paths['raw_rainbow'], templates['rainbow'], paths['formatted_rainbow'])
-        quote_coverage=None
-        source_plan=report.parent/'table-validation-plan.json'
-        if source_plan.exists():
-            from .public_quotes import attach_four
-            quote_coverage=attach_four(paths,source_plan,staging)
-        elif {'SGD挂牌','USD促销','CNY促销'} <= set(Book(report).sheets):
-            raise ValueError('完整交付缺少对应报价计划，无法核对四份报价集合')
-        native=validate_native_books(paths,staging)
-        save(staging/'native-open-check.json',_relocate(native,staging,output))
-        save(staging / 'report-format.audit.json', _relocate(report_audit, staging, output))
-        save(paths['formatted_rainbow'].with_suffix('.audit.json'), _relocate(rainbow_audit, staging, output))
-        if sha(report) != inputs['report_sha256'] or sha(rainbow) != inputs['rainbow_sha256']:
-            raise ValueError('采集工作簿在格式整理期间发生变化。')
-        result = {'version': 2, 'status': 'complete', 'as_of': as_of.isoformat(),
-                  'previous':None,'comparison_mode':'latest_two_columns',
-                  'rainbow_sgd_policy':SGD_PROMO_POLICY,
-                  'comparison_columns':report_audit.get('comparison_columns',{}),'inputs': inputs,
-                  'removed_prior_date_sgd_quotes': stale_sgd_quotes,
-                  'quote_coverage':quote_coverage,
-                  'files': {k: str(output / name) for k, name in names.items()},
-                  'hashes': {k: sha(p) for k, p in paths.items()},
-                  'audit_files': [str(output / 'report-format.audit.json'),
-                                  str((output / names['formatted_rainbow']).with_suffix('.audit.json')),
-                                  str(output/'native-open-check.json')]+([str(output/'quote-coverage.audit.json')] if quote_coverage else [])}
-        save(staging / 'delivery.json', result)
-        staging.rename(output)
+    pending = output.with_name('.'+output.name+'-awaiting-excel')
+    if not pending.exists():
+        with tempfile.TemporaryDirectory(prefix='.four-workbooks-', dir=output.parent) as tmp:
+            staging = Path(tmp) / 'delivery'
+            staging.mkdir()
+            paths = {k: staging / name for k, name in names.items()}
+            shutil.copy2(report, paths['raw_report'])
+            shutil.copy2(rainbow, paths['raw_rainbow'])
+            from .rainbow_borders import fix_sgd_bank_borders
+            fix_sgd_bank_borders(paths['raw_rainbow'])
+            stale_sgd_quotes = clear_stale_sgd_quotes(paths['raw_rainbow'], as_of)
+            report_audit = format_report(report, templates['report'], paths['formatted_report'])
+            if expected_previous_date is not None:
+                for name, sections in report_audit['comparison_columns'].items():
+                    prior_dates = {s['previous_date'] for s in sections if s['previous_date']}
+                    if prior_dates != {expected_previous_date}:
+                        raise ValueError(f'{name} 的上期实际日期为 {sorted(prior_dates)}，应为 {expected_previous_date}。')
+            rainbow_audit = format_rainbow(paths['raw_rainbow'], templates['rainbow'], paths['formatted_rainbow'])
+            quote_coverage=None
+            source_plan=report.parent/'table-validation-plan.json'
+            if source_plan.exists():
+                from .public_quotes import attach_four
+                quote_coverage=attach_four(paths,source_plan,staging)
+            elif {'SGD挂牌','USD促销','CNY促销'} <= set(Book(report).sheets):
+                raise ValueError('完整交付缺少对应报价计划，无法核对四份报价集合')
+            save(staging / 'report-format.audit.json', _relocate(report_audit, staging, output))
+            save(paths['formatted_rainbow'].with_suffix('.audit.json'), _relocate(rainbow_audit, staging, output))
+            if sha(report) != inputs['report_sha256'] or sha(rainbow) != inputs['rainbow_sha256']:
+                raise ValueError('采集工作簿在格式整理期间发生变化。')
+            result = {'version': 2, 'status': 'awaiting_native_check', 'as_of': as_of.isoformat(),
+                      'previous':None,'comparison_mode':'latest_two_columns',
+                      'rainbow_sgd_policy':SGD_PROMO_POLICY,
+                      'comparison_columns':report_audit.get('comparison_columns',{}),'inputs': inputs,
+                      'removed_prior_date_sgd_quotes': stale_sgd_quotes,
+                      'quote_coverage':quote_coverage,
+                      'files': {k: str(output / name) for k, name in names.items()},
+                      'hashes': {k: sha(p) for k, p in paths.items()},
+                      'audit_files': [str(output / 'report-format.audit.json'),
+                                      str((output / names['formatted_rainbow']).with_suffix('.audit.json')),
+                                      str(output/'native-open-check.json')]+([str(output/'quote-coverage.audit.json')] if quote_coverage else [])}
+            save(staging / 'delivery.json', result)
+            staging.rename(pending)
+    result = load(pending/'delivery.json')
+    if result['inputs'] != inputs:
+        raise ValueError('待验收文件的输入已改变：' + str(pending))
+    paths = {k: pending/name for k, name in names.items()}
+    for kind, path in paths.items():
+        if not path.is_file() or sha(path) != result['hashes'][kind]:
+            raise ValueError('待验收工作簿缺失或被修改：' + str(path))
+    if result['status'] != 'complete':
+        native = validate_native_books(paths, pending)
+        save(pending/'native-open-check.json', _relocate(native, pending, output))
+        result['status'] = 'complete'
+        save(pending/'delivery.json', result)
+    if sha(report) != inputs['report_sha256'] or sha(rainbow) != inputs['rainbow_sha256']:
+        raise ValueError('采集工作簿在交付验收期间发生变化。')
+    pending.rename(output)
     return result

@@ -1,4 +1,5 @@
-"""Choose and snapshot the user's two existing, compatible workbook templates."""
+"""Choose and snapshot compatible workbook templates for a run."""
+from datetime import date,timedelta
 from pathlib import Path
 import re,shutil
 from .common import load,save
@@ -11,6 +12,42 @@ CONFIG=ROOT/'config/input-workbooks.local.json'
 REPORT_SHEETS=['最高报价汇总 ','Bank List','SGD促销','USD促销','CNY促销','其他外币促销利率','Premier Rates']+[c+'挂牌' for c in ['SGD','USD','CNY','AUD','NZD','CAD','HKD','EUR','GBP']]
 RAINBOW_SHEETS=['SGD Promotional Rate','SGD Board Rate','USD Rate + Other Currency Rates']
 KNOWN_BANKS={'BEA','BOC','CIMB','CITI','DBS','DBS/POSB','HLB','HLF','HSBC','ICBC','Maybank','OCBC','RHB','SBI','SCB','SingFinance','Singapura Finance','UOB'}
+
+def previous_delivery(project, as_of):
+    """Prefer Wednesday of the previous Monday-to-Sunday week."""
+    from .delivery import verify_delivery
+
+    project=Path(project).resolve()
+    previous_week_start=as_of-timedelta(weeks=1,days=as_of.weekday())
+    weekly_day=previous_week_start+timedelta(days=2)
+    candidates=[]
+    for path in (project/'runs').glob('all-*/workflow.json'):
+        output=project/'outputs'/path.parent.name
+        try:
+            run=load(path)
+            if (run['status']!='complete' or run['mode'] not in ('live','rebuild')
+                or Path(run['output']).resolve()!=output):
+                continue
+            dates=run['source_dates']
+            day=date.fromisoformat(dates['sgd'])
+            if day>=as_of or any(dates[k]!=day.isoformat() for k in ('board','fx')):
+                continue
+        except (OSError,KeyError,TypeError,ValueError):
+            continue
+        candidates.append((day==weekly_day,day,output))
+
+    for preferred,day,output in sorted(candidates,reverse=True):
+        try:
+            delivery=verify_delivery(output)
+            if delivery['as_of']!=day.isoformat():
+                continue
+        except (OSError,KeyError,TypeError,ValueError,AttributeError):
+            continue
+        return dict(mode='previous_delivery',as_of=day.isoformat(),delivery=str(output),
+                    policy='previous_wednesday' if preferred else 'latest_earlier_delivery',
+                    **{kind:delivery['files']['raw_'+kind] for kind in ('report','rainbow')},
+                    hashes={kind:delivery['hashes']['raw_'+kind] for kind in ('report','rainbow')})
+
 
 def configuration(path=CONFIG):
     from .runtime import project_path
@@ -45,7 +82,9 @@ def prepare_selected_inputs(work,config):
     books=validate(config['report'],config['rainbow']);out=Path(work)/'selected-input';out.mkdir()
     source={};files={}
     for kind in ['report','rainbow']:
-        origin=Path(config[kind]).resolve();target=out/(kind+'.xlsx');before=sha(origin);shutil.copy2(origin,target)
+        origin=Path(config[kind]).resolve();target=out/(kind+'.xlsx');before=sha(origin)
+        if config.get('hashes',{}).get(kind,before)!=before:raise ValueError('上期交付文件已改变：'+str(origin))
+        shutil.copy2(origin,target)
         if sha(target)!=before or sha(origin)!=before:raise ValueError('选定文件在复制时发生变化，请保存Excel后重试。')
         files[kind+'_output']=str(target.resolve());source[kind]=dict(path=str(origin),sha256=before)
     def last_row(s):return max(int(re.search(r'\d+$',a)[0]) for a,v in s.items() if v not in [None,''])

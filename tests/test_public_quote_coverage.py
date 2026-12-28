@@ -7,6 +7,44 @@ from market_rates.public_quotes import attach_four
 
 
 class PublicCoverageTests(TestCase):
+    def test_summary_layout_keeps_retired_tenor_and_appends_without_collision(self):
+        from market_rates.multi_bank_validation import summary_tenor_columns
+
+        sheet = {'B3': 'Bank', 'C3': '1M', 'N3': '2M', 'Q3': '8M', 'R3': '10M', 'S3': 'Note', 'Q17': 0.0212}
+        groups = [{'display_tenor': tenor} for tenor in ['1M', '2M', '5M', '10M']]
+        columns, new_headers = summary_tenor_columns(sheet, 3, groups)
+        self.assertEqual(columns, [(3, '1M'), (14, '2M'), (17, '8M'), (18, '10M'), (20, '5M')])
+        self.assertEqual(new_headers, [{'row': 3, 'col': 20, 'tenor': '5M'}])
+
+    def test_summary_clears_only_unplanned_prior_date_formula_without_winner(self):
+        from pathlib import Path
+        from openpyxl import Workbook
+        from market_rates.public_quotes import align_sgd_summary
+        from market_rates.report_xml import Book, M
+
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'report.xlsx'
+            workbook = Workbook()
+            summary = workbook.active
+            summary.title = '最高报价汇总 '
+            summary['B3'], summary['Q3'], summary['B17'] = 'Bank', '8M', 'Singapura Finance'
+            workbook.create_sheet('明细_20261216')
+            workbook.create_sheet('明细_20261223')
+            workbook.save(path)
+            cat = dict(records=[], winners=[], sgd_as_of='2026-12-23', sgd_summary_cells=set())
+            formula = "MAX('明细_20261216'!$H$119)"
+            for form, planned in [(None, set()), ('MAX(明细_20261223!H119)', set()), (formula, {(17, 17)})]:
+                book = Book(path)
+                book.sheets[summary.title].put(17, 17, .0212, formula=form)
+                book.save(path)
+                with self.subTest(form=form, planned=planned), self.assertRaisesRegex(ValueError, 'Singapura Finance/8M'):
+                    align_sgd_summary(path, dict(cat, sgd_summary_cells=planned), source_sheet='明细_20261223')
+            audit = align_sgd_summary(path, cat, source_sheet='明细_20261223')
+            self.assertEqual(audit['cleared_prior_date_rates'][0]['source_dates'], ['2026-12-16'])
+            saved = Book(path).sheets[summary.title]
+            self.assertEqual(saved.value(17, 17), '-')
+            self.assertIsNone(saved.cells[17, 17].find(M+'f'))
+
     def test_missing_group_needs_explicit_manual_reason(self):
         key=('BANK','SGD','promo','product','3M','personal','online')
         cat=dict(records=[],winners=[],source_coverage=[],source_counts=Counter({key:1}),manual_adjustments={})

@@ -7,10 +7,13 @@ from pathlib import Path
 from scripts.platform_runtime import prepare_environment
 
 ROOT=Path(__file__).resolve().parents[1]
+# 获取当前脚本所在的目录路径，并将其存储在变量 ROOT 中。
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument("action");args=p.parse_args()
-    py=sys.executable
+    p=argparse.ArgumentParser() # 创建一个 ArgumentParser 对象，用于解析命令行参数。p是用来接受命令行参数的对象。
+    p.add_argument("action") # 添加一个位置参数 action，用于指定要执行的操作。
+    args=p.parse_args() # 参数解析，将命令行参数解析为一个命名空间对象 args，其中包含了 action 参数的值。类似于一个字典，可以通过 args.action 来访问 action 参数的值。
+    py=sys.executable # 获取当前 Python 解释器的路径，并将其存储在变量 py 中
     actions={
         "email-settings":[py,"-m","scripts.email_settings"],
         "send-email":[py,"-m","scripts.send_report_email","--gui"],
@@ -41,8 +44,12 @@ def main():
         raise ValueError("Unknown Mac action: "+args.action)
     cmd=actions[args.action]
     if args.action in {'run','rebuild','check'}:
-        return subprocess.run(cmd,cwd=ROOT,env=prepare_environment()).returncode
+        return subprocess.run(
+            cmd,
+            cwd=ROOT, # 指定子进程的工作目录为 ROOT，即当前脚本所在的目录。
+            env=prepare_environment() # prepare_environment() 是项目中定义的函数，用来准备子进程所需要的运行环境
+            ).returncode
     subprocess.run(cmd,cwd=ROOT,check=True,env=prepare_environment())
     return 0
 
-if __name__=="__main__":raise SystemExit(main())
+if __name__=="__main__":raise SystemExit(main()) # SystemExit 将执行结果作为退出状态交还给操作系统

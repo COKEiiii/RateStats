@@ -1,8 +1,13 @@
 import unittest
+from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
-from market_rates.input_workbooks import configuration,save_configuration,validate,REPORT_SHEETS,RAINBOW_SHEETS
+from market_rates.common import save
+from market_rates.input_workbooks import (
+    configuration, previous_delivery, save_configuration, validate, REPORT_SHEETS, RAINBOW_SHEETS,
+)
+from market_rates.table_validation import sha
 
 class InputWorkbookTests(unittest.TestCase):
     def test_bad_selection_keeps_previous_setting(self):
@@ -35,3 +40,47 @@ class InputWorkbookTests(unittest.TestCase):
             with patch('market_rates.input_workbooks.read_xlsx',return_value=report):
                 with self.assertRaisesRegex(ValueError,'缺少工作表：Premier Rates'):
                     validate(a,b)
+
+    def test_weekly_comparison_uses_an_earlier_verified_four_file_delivery(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+
+            def archive(as_of, time='090000', status='complete'):
+                name = 'all-'+as_of.replace('-', '')+'-'+time+'-000000'
+                output = root/'outputs'/name
+                output.mkdir(parents=True)
+                files, hashes = {}, {}
+                for kind in ('raw_report', 'raw_rainbow', 'formatted_report', 'formatted_rainbow'):
+                    book = output/(kind+'.xlsx')
+                    book.write_text(kind, encoding='utf8')
+                    files[kind], hashes[kind] = str(book), sha(book)
+                save(output/'delivery.json', dict(status='complete', as_of=as_of, files=files, hashes=hashes))
+                save(root/'runs'/name/'workflow.json', dict(status=status, mode='live', output=str(output),
+                     source_dates=dict.fromkeys(('sgd', 'board', 'fx'), as_of)))
+                return output
+
+            weekly = archive('2026-12-02')
+            monday = archive('2026-12-07')
+            archive('2026-12-08', status='failed')
+            next_weekly = archive('2026-12-09')
+            archive('2026-12-10')
+
+            for day in range(7, 14):
+                with self.subTest(as_of=day):
+                    selected = previous_delivery(root, date(2026, 12, day))
+                    self.assertEqual(selected['delivery'], str(weekly))
+                    self.assertEqual(selected['policy'], 'previous_wednesday')
+                    self.assertEqual(Path(selected['report']), weekly/'raw_report.xlsx')
+                    self.assertEqual(Path(selected['rainbow']), weekly/'raw_rainbow.xlsx')
+            self.assertEqual(previous_delivery(root, date(2026, 12, 14))['delivery'], str(next_weekly))
+            self.assertIsNone(previous_delivery(root, date(2026, 12, 2)))
+
+            (weekly/'formatted_rainbow.xlsx').write_text('modified', encoding='utf8')
+            fallback = previous_delivery(root, date(2026, 12, 9))
+            self.assertEqual(fallback['delivery'], str(monday))
+            self.assertEqual(fallback['policy'], 'latest_earlier_delivery')
+            self.assertEqual(previous_delivery(root, date(2026, 12, 10))['delivery'], str(next_weekly))
+
+            weekly_before_new_year = archive('2026-12-23')
+            archive('2026-12-30')
+            self.assertEqual(previous_delivery(root, date(2027, 1, 1))['delivery'], str(weekly_before_new_year))

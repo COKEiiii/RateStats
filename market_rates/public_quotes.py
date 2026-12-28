@@ -1,7 +1,9 @@
 """One lossless public quote catalog and one retail selection for four deliveries."""
 from collections import defaultdict,Counter
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
+import re
 import xml.etree.ElementTree as ET
 
 from .common import load,save,digest
@@ -74,8 +76,10 @@ def catalog(plan_path):
         win=personal_offer(eligible)
         tied=[r['quote_id'] for r in eligible if is_personal(r['audience']) and win and Decimal(r['rate_pct'])==Decimal(win['rate_pct'])]
         winners.append(dict(bank=bank,currency=cur,rate_type=kind,tenor=t,quote_id=win['quote_id'] if win else None,rate_pct=win['rate_pct'] if win else None,tied_quotes=tied))
+    sgd=plans['sgd']
     return dict(records=records,winners=winners,source_coverage=coverage,source_counts=source_counts,
-                manual_adjustments=manual_adjustments,sgd_input_sheet=plans['sgd']['input_sheet'])
+                manual_adjustments=manual_adjustments,sgd_input_sheet=sgd['input_sheet'],sgd_as_of=sgd['as_of'],
+                sgd_summary_cells={(item['row'],item['col']) for item in sgd['summary']})
 
 
 def values(row):
@@ -119,11 +123,23 @@ def write_catalog(path,cat):
     return dict(quotes=len(cat['records']),groups=len(cat['winners']),catalog_sha256=digest([values(r) for r in cat['records']]),selection_sha256=digest(rows),passed=True)
 
 
+def prior_sgd_summary_dates(book, formula, as_of):
+    """Recognize a saved summary formula composed only of older detail references."""
+    match=re.fullmatch(r'MAX\((.+)\)',formula or '',re.I)
+    if not match:return []
+    refs=[re.fullmatch(r"('?)明细_(\d{8})\1!\$?H\$?[1-9]\d*",ref.strip()) for ref in match[1].split(',')]
+    if any(not ref or '明细_'+ref[2] not in book.sheets for ref in refs):return []
+    try:
+        dates={date.fromisoformat(ref[2]) for ref in refs}
+    except ValueError:
+        return []
+    return [day.isoformat() for day in sorted(dates)] if max(dates)<date.fromisoformat(as_of) else []
+
+
 def align_sgd_summary(path,cat,*,preserve_quote_notes=False,source_sheet=None):
     """Use the canonical selected records for the summary's amount and terms."""
-    import re
     from .scope import bank_name
-    from .report_xml import numeric
+    from .report_xml import address,numeric
     book=Book(path);sheet=next((s for n,s in book.sheets.items() if n.strip()=='最高报价汇总'),None)
     if sheet is None:return dict(skipped=True)
     headers=sorted(r for (r,c) in sheet.cells if c==2 and sheet.value(r,c)=='Bank')
@@ -133,7 +149,8 @@ def align_sgd_summary(path,cat,*,preserve_quote_notes=False,source_sheet=None):
     index={r['quote_id']:r for r in cat['records']};selected=defaultdict(dict)
     for w in cat['winners']:
         if w['currency']=='SGD' and w['rate_type']=='promo':selected[w['bank']][w['tenor']]=index.get(w['quote_id'])
-    styles=StyleMap(book,book);changes=[];checked=0
+    styles=StyleMap(book,book);changes=[];cleared_stale=[];checked=0
+    planned=cat.get('sgd_summary_cells')
     for row in range(first+1,end):
         label=sheet.value(row,2)
         if not label or not re.fullmatch(r'[A-Za-z][A-Za-z /&.-]*',str(label)):continue
@@ -143,7 +160,14 @@ def align_sgd_summary(path,cat,*,preserve_quote_notes=False,source_sheet=None):
         for column,tenor in columns.items():
             quote=picks.get(tenor);expected=Decimal(quote['rate_pct'])/100 if quote else None;actual=sheet.value(row,column)
             if bank_in_scope(bank) and ((expected is not None and (not numeric(actual) or abs(actual-expected)>Decimal('1e-12'))) or (expected is None and numeric(actual))):
-                raise ValueError('SGD汇总最高值与统一获选记录不一致：'+str(label)+'/'+tenor)
+                # Older checkpoints can omit a tenor column with no current offers.
+                dates=[]
+                if expected is None and source_sheet and planned is not None and (row,column) not in planned:
+                    dates=prior_sgd_summary_dates(book,sheet.cells[row,column].findtext(M+'f'),cat['sgd_as_of'])
+                if not dates:
+                    raise ValueError('SGD汇总最高值与统一获选记录不一致：'+str(label)+'/'+tenor)
+                cleared_stale.append(dict(cell=address(row,column),bank=bank,tenor=tenor,
+                                          prior_rate=str(actual),source_dates=dates))
             if expected is None and actual!='-':sheet.put(row,column,'-')
             checked+=1
         amount,note=summary_terms(list(picks.items()))
@@ -197,7 +221,8 @@ def align_sgd_summary(path,cat,*,preserve_quote_notes=False,source_sheet=None):
         for column,width in ((delta+1,28),(delta+2,70)):widths[column]=dict(widths.get(column,{}),width=str(width),hidden='0',customWidth='1')
         set_columns(main,widths)
     book.save(path)
-    return dict(passed=True,rates_checked=checked,updated_cells=changes,main_selection=main_checks)
+    return dict(passed=True,rates_checked=checked,updated_cells=changes,main_selection=main_checks,
+                cleared_prior_date_rates=cleared_stale)
 
 
 def attach_four(files,plan_path,folder):

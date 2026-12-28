@@ -43,6 +43,24 @@ def deferred_actual_tenors(offers,cfg,policy):
     return configured|unmapped,unmapped-configured
 
 
+def summary_tenor_columns(sheet, header, groups):
+    from .quote_layout import tenor_order
+    from .report_xml import pos
+
+    cells = {pos(address)[1]: value for address, value in sheet.items()
+             if value is not None and re.fullmatch(r'[A-Z]+' + str(header), address)}
+    columns = {column: value for column, value in cells.items() if re.fullmatch(r'\d+[MD]', str(value))}
+    if len(columns) != len(set(columns.values())):
+        raise ValueError('SGD summary has duplicate tenor headings')
+    added = []
+    next_column = max([13, *cells]) + 1
+    for tenor in sorted({g['display_tenor'] for g in groups} - set(columns.values()), key=tenor_order):
+        columns[next_column] = tenor
+        added.append(dict(row=header, col=next_column, tenor=tenor))
+        next_column += 1
+    return sorted(columns.items()), added
+
+
 def plan_multi(run_folder,report,rainbow,inspection,output,approved=None):
     root=Path(run_folder);out=Path(output);run=load(root/'run.json');cfg=load(root/'config.snapshot.json');result=load(root/'result.json')
     if not run.get('pilot',{}).get('no_publication'):raise ValueError('Validation-only run required')
@@ -212,35 +230,21 @@ def plan_multi(run_folder,report,rainbow,inspection,output,approved=None):
             if labels and labels[-1]['bank']==b['bank']:labels[-1]['end']=b['target_start']+len(b['rows'])-1
             else:labels.append(dict(bank=b['bank'],start=b['target_start'],end=b['target_start']+len(b['rows'])-1))
         rainbow_groups.append(dict(col=int(col),tenor=value['title'],blocks=ranked,bank_labels=labels,last_row=r-1))
-    summary=[]
-    headers=snap['summary'][0]['values'][1:]
-    for sr in snap['summary'][1:]:
-        name=sr['values'][0]
-        names=['DBS','POSB'] if name=='DBS/POSB' else ['MARI' if name=='Maribank' else name]
-        if not any(b in base for b in names):continue
-        for c,t in enumerate(headers,3):
-            summary.append(dict(row=sr['row'],col=c,bank=name,tenor=t,
-                input_rows=[r['input_row'] for g in groups if g['bank'] in names and g['display_tenor']==t for r in g['details'] if is_personal(r['audience'])]))
-    summary_headers=[]
     from .quote_layout import tenor_order
-    existing_summary=book['最高报价汇总 ']
-    for offset,t in enumerate(sorted({g['display_tenor'] for g in groups}-set(headers),key=tenor_order)):
-        candidates=[a for a,v in existing_summary.items() if v==t and re.fullmatch(r'[A-Z]+3',a)]
-        c=14+offset
-        if candidates:
-            c=0
-            for char in re.match(r'[A-Z]+',candidates[0])[0]:c=c*26+ord(char)-64
-        summary_headers.append(dict(row=3,col=c,tenor=t))
-        for sr in snap['summary'][1:]:
-            name=sr['values'][0]
-            if name not in base:continue
-            summary.append(dict(row=sr['row'],col=c,bank=name,tenor=t,input_rows=[r['input_row'] for g in groups if g['bank']==name and g['display_tenor']==t for r in g['details'] if is_personal(r['audience'])]))
+    from .scope import bank_name
+    summary_columns,summary_headers=summary_tenor_columns(book['最高报价汇总 '],snap['summary'][0]['row'],groups)
+    summary=[]
     summary_metadata=[]
     for sr in snap['summary'][1:]:
-        name=sr['values'][0];names=['DBS','POSB'] if name=='DBS/POSB' else [name]
+        name=sr['values'][0];names=['DBS','POSB'] if name=='DBS/POSB' else [bank_name(name)]
         if not any(bank in base for bank in names):continue
-        terms=sorted({g['display_tenor'] for g in groups if g['bank'] in names},key=tenor_order)
-        chosen=[(t,personal_offer([r for g in groups if g['bank'] in names and g['display_tenor']==t for r in g['details']])) for t in terms]
+        rows_by_tenor=defaultdict(list)
+        for group in groups:
+            if group['bank'] in names:rows_by_tenor[group['display_tenor']].extend(group['details'])
+        for c,t in summary_columns:
+            summary.append(dict(row=sr['row'],col=c,bank=name,tenor=t,
+                input_rows=[r['input_row'] for r in rows_by_tenor.get(t,[]) if is_personal(r['audience'])]))
+        chosen=[(t,personal_offer(rows_by_tenor[t])) for t in sorted(rows_by_tenor,key=tenor_order)]
         amount,note=summary_terms(chosen)
         summary_metadata.extend([dict(row=sr['row'],col=10,value=amount),dict(row=sr['row'],col=11,value=note)])
     date_rows=[int(a[1:]) for a,v in sheet.items() if a.startswith('A') and a[1:].isdigit() and v=='日期']

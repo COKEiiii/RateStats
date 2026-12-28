@@ -1,6 +1,6 @@
 """One local entry: fresh rates -> Premier sync -> four validated workbooks."""
 import argparse,contextlib,json,os,sys,traceback
-from datetime import datetime,timezone,timedelta
+from datetime import date,datetime,timezone,timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 from market_rates.common import load,save
@@ -56,14 +56,18 @@ def project_lock():
         try:yield
         finally:fcntl.flock(f.fileno(),fcntl.LOCK_UN)
 
-def preflight():
+def preflight(template_output=None):
     from market_rates.model_adapter import provider
     from market_rates.ollama_adapter import settings
     cfg=load(ROOT/'config/project.local.json')
     try:provider(cfg);settings(cfg)
     except ValueError as exc:raise ValueError('只允许本机Ollama：'+str(exc)) from exc
     from scripts.check_environment import check
-    result=check(browser=True,excel=True,model=True)
+    workbook_paths=None
+    if template_output:
+        plan=load(Path(template_output)/'table-validation-plan.json')
+        workbook_paths={kind:plan[kind+'_output'] for kind in ('report','rainbow')}
+    result=check(browser=True,excel=True,model=True,workbook_paths=workbook_paths)
     if not result['passed']:raise ValueError('运行环境检查未通过：'+'；'.join(c['name']+'：'+c.get('error','') for c in result['checks'] if not c['passed']))
     return result
 
@@ -134,16 +138,25 @@ def run(args):
                 # Never edit the old manifest or recursively acquire its lock.
                 args.resume=None;args.mode='live'
         if not args.resume:
-            work=ROOT/'runs'/('all-'+datetime.now().strftime('%Y%m%d-%H%M%S-%f'));work.mkdir()
-            selected=seeds()
-            from market_rates.input_workbooks import configuration,prepare_selected_inputs
-            inputs=configuration()
-            if inputs['mode']=='selected' or not selected.get('final_output'):
-                if inputs['mode']!='selected':inputs=dict(mode='selected',report=str(ROOT/'inputs/baseline-report.xlsx'),rainbow=str(ROOT/'inputs/baseline-rainbow.xlsx'))
-                selected['final_output']=prepare_selected_inputs(work,inputs)
-            if args.mode=='rebuild' and any(not selected.get(k) for k in ('sgd_source','board_source','fx_source')):
-                raise ValueError('本项目尚无完整采集记录，不能重建；请先运行实时采集。')
-            state=dict(project=str(ROOT),mode=args.mode,status='running',completed=[],seeds=selected,input_selection=inputs,results={},started_at=datetime.now(timezone(timedelta(hours=8))).isoformat())
+            started=datetime.now(timezone(timedelta(hours=8)))
+            work=ROOT/'runs'/('all-'+started.strftime('%Y%m%d-%H%M%S-%f'));work.mkdir()
+            selected=seeds() if args.mode=='rebuild' else {}
+            as_of=started.date()
+            if args.mode=='rebuild':
+                source_keys=('sgd_source','board_source','fx_source')
+                if any(not selected.get(k) for k in source_keys):
+                    raise ValueError('本项目尚无完整采集记录，不能重建；请先运行实时采集。')
+                dates={load(Path(selected[k])/'run.json')['as_of'] for k in source_keys}
+                if len(dates)!=1:
+                    raise ValueError('重建的 SGD 促销、挂牌和外币促销资料日期不一致。')
+                as_of=date.fromisoformat(dates.pop())
+            from market_rates.input_workbooks import configuration,prepare_selected_inputs,previous_delivery
+            inputs=previous_delivery(ROOT,as_of) or configuration()
+            if inputs['mode']=='latest':
+                inputs=dict(mode='selected',report=str(ROOT/'inputs/baseline-report.xlsx'),rainbow=str(ROOT/'inputs/baseline-rainbow.xlsx'))
+            selected['final_output']=prepare_selected_inputs(work,inputs)
+            state=dict(project=str(ROOT),mode=args.mode,status='running',completed=[],seeds=selected,
+                       input_selection=inputs,results={},started_at=started.isoformat())
         from market_rates.delivery import prepare_templates
         state.pop('failure_details', None)
         state.pop('error', None)
@@ -165,7 +178,7 @@ def run(args):
             state['format_templates']=prepare_templates(work)
             state['stage']='本机模型启动'
             start_model(work,env)
-            stage('本机依赖检查',lambda:save(work/'preflight.json',preflight()))
+            stage('本机依赖检查',lambda:save(work/'preflight.json',preflight(seed['final_output'])))
             def sgd():
                 folder=work/'sgd';receipt=work/'sgd-result.json'
                 argv=['--mode',args.mode,'--no-open','--receipt',receipt]
@@ -195,11 +208,24 @@ def run(args):
                 results['board']={k:result[k] for k in ['output','source_run']}
             stage('全部挂牌',board)
             def capture_fx():
+                from market_rates.scb_fx_recovery import SINGAPORE,reuse_same_day_scb
+                capture_day=datetime.fromisoformat(state['started_at']).astimezone(SINGAPORE).date()
                 root=work/'fx-capture'
                 for bank in FX_BANKS:
                     folder=root/bank
-                    command('03外币采集-'+bank,'scripts.capture_fx_promo','--out',root,'--banks',bank,bank=bank,business='外币定存促销',step='采集')
-                    command('03外币核验-'+bank,'scripts.verify_fx_wave','--run',folder,bank=bank,business='外币定存促销',step='核验')
+                    reused=reuse_same_day_scb(ROOT,work,capture_day) if bank=='SCB' else None
+                    if reused is None:
+                        try:
+                            command('03外币采集-'+bank,'scripts.capture_fx_promo','--out',root,'--banks',bank,bank=bank,business='外币定存促销',step='采集')
+                        except StepFailure:
+                            reused=reuse_same_day_scb(ROOT,work,capture_day) if bank=='SCB' else None
+                            if reused is None:raise
+                    if reused:
+                        message='SCB 官网返回 HTTP 403，使用当日已核验的原始证据 '+reused['source']
+                        print(message,flush=True)
+                        with (work/'03外币采集-SCB.log').open('a',encoding='utf8') as log:log.write('\n'+message+'\n')
+                    else:
+                        command('03外币核验-'+bank,'scripts.verify_fx_wave','--run',folder,bank=bank,business='外币定存促销',step='核验')
                 combined=work/'fx-combined'
                 if combined.exists():
                     combined.rename(work/('fx-combined-attempt-'+datetime.now().strftime('%H%M%S%f')))
@@ -208,8 +234,12 @@ def run(args):
             if args.mode=='live':stage('外币促销采集',capture_fx)
             else:results['fx_source']=seed['fx_source']
             def fx():
-                command('04外币促销插表','scripts.run_fx_promo','--run',results['fx_source'],'--base-output',results['board']['output'],'--no-open',business='外币定存促销',step='Excel 插表')
-                results['fx']=load(ROOT/'outputs/latest-fx-promo.json')
+                folder=ROOT/'outputs'/('fx-promo-'+work.name.removeprefix('all-'))
+                receipt=work/'fx-result.json'
+                command('04外币促销插表','scripts.run_fx_promo','--run',results['fx_source'],
+                        '--base-output',results['board']['output'],'--work-dir',folder,'--receipt',receipt,
+                        '--no-open',business='外币定存促销',step='Excel 插表')
+                results['fx']=load(receipt)
             stage('外币促销插表',fx)
             p=load(Path(results['fx']['output'])/'table-validation-plan.json')
             def premier():
@@ -220,8 +250,11 @@ def run(args):
             stage('新元增幅检查',lambda:save(work/'sgd-comparison.json',check_saved(p['report_output'])))
             def delivery():
                 from market_rates.delivery import publish_four
+                input_selection=state.get('input_selection',{})
+                previous_date=input_selection['as_of'] if input_selection.get('mode')=='previous_delivery' else None
                 results['delivery']=publish_four(p['report_output'],p['rainbow_output'],state['format_templates'],
-                    ROOT/'outputs'/work.name,project_root=ROOT,started_at=state['started_at'])
+                    ROOT/'outputs'/work.name,project_root=ROOT,started_at=state['started_at'],
+                    expected_previous_date=previous_date)
             stage('格式对齐与四份输出',delivery)
             from market_rates.delivery import verify_delivery
             verify_delivery(ROOT/'outputs'/work.name)

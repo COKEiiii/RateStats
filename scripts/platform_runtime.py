@@ -8,6 +8,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+from time import sleep
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -42,6 +43,16 @@ def open_path(path: str | Path) -> None:
 def excel_command(operation: str, *args: str | Path) -> list[str]:
     """Build a command for the macOS Excel backend."""
     return [sys.executable, "-m", "scripts.excel_native", operation, *map(str, args)]
+
+
+def retry_excel_write(run, *, retries=1, delay_seconds=2):
+    """Retry a disconnected workbook writer in a fresh process, with a limit."""
+    for _ in range(retries):
+        if run((0, os.EX_TEMPFAIL)) == 0:
+            return
+        print(f'Excel 暂时无法完成当前步骤，{delay_seconds} 秒后启动新的实例重试。', flush=True)
+        sleep(delay_seconds)
+    run((0,))
 
 
 def prepare_environment(env: dict[str, str] | None = None) -> dict[str, str]:

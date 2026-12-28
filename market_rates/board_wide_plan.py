@@ -19,6 +19,26 @@ from .quote_layout import tenor_order
 from .board_wave import validate_wave
 from .sheet_names import unused_sheet_name
 
+def board_write_identity(plan_path):
+    return {'plan_sha256': sha(plan_path), 'input_sha256': sha(plan_path.parent/'board-inputs.xlsx')}
+
+
+def retained_board_checks(plan_path, plan):
+    checkpoint = plan_path.parent/'board-native-checkpoint.json'
+    if not checkpoint.exists():
+        return {}
+    receipt = load(checkpoint)
+    if receipt.get('inputs') != board_write_identity(plan_path):
+        return {}
+    retained = {}
+    for kind in ('report', 'rainbow'):
+        entry = receipt['workbooks'].get(kind)
+        path = Path(plan[kind+'_output'])
+        if entry and path.is_file() and entry['sha256'] == sha(path):
+            retained[kind] = entry
+    return retained
+
+
 def canonical_bank(bank):
     label=str(bank).strip()
     return {'dbs/posb':'DBS','posb':'DBS','citibank':'CITI','citi':'CITI','hl bank':'HLB','hlb':'HLB'}.get(label.casefold(),label)

@@ -78,6 +78,23 @@ class NativePlanTests(unittest.TestCase):
         self.assertEqual(plan_array_value(0),0)
         self.assertIsNone(plan_array_value(None))
 
+    def test_formula_write_can_set_an_explicit_mac_apple_event_timeout(self):
+        from scripts.excel_native import set_formula
+
+        target = Mock()
+        matrix = [['=MAX(I4:I5)', "'-", None]]
+        set_formula(target, matrix, timeout=180)
+        target.api.formula.set.assert_called_once_with(matrix, timeout=180)
+        set_formula(target, '=MAX(I4:I5)')
+        self.assertEqual(target.formula, [['=MAX(I4:I5)']])
+
+    def test_cell_block_builds_a1_address_without_excel_coordinate_lookup(self):
+        from scripts.excel_native import cell_block
+
+        sheet = Mock()
+        self.assertIs(cell_block(sheet, (21, 1), (21, 29)), sheet.range.return_value)
+        sheet.range.assert_called_once_with('A21:AC21')
+
     def test_batched_native_readback_keeps_sparse_assertions_strict(self):
         from scripts.excel_native import check_pending_cells
         area=Mock();area.options.return_value=SimpleNamespace(value=[[0,'-'],[None,.0165]])
@@ -122,7 +139,39 @@ class NativePlanTests(unittest.TestCase):
                     action_board(path)
             inputs.close.assert_called_once()
 
-    def test_board_exit_classifies_only_connection_loss_as_retryable(self):
+    def test_sgd_cleanup_preserves_original_disconnect(self):
+        import os
+        from market_rates.common import save
+        from market_rates.table_validation import sha
+        from scripts.excel_native import CommandError, main
+        from aem import ae
+
+        with TemporaryDirectory() as folder:
+            out = Path(folder)
+            template = out/'template.xlsx'
+            template.write_bytes(b'frozen template')
+            (out/'validation-inputs.xlsx').write_bytes(b'frozen inputs')
+            plan = {'mode': 'validation_only', 'details': []}
+            for kind in ('report', 'rainbow'):
+                plan.update({f'{kind}_template': str(template), f'{kind}_sha256': sha(template),
+                             f'{kind}_output': str(out/f'{kind}.xlsx')})
+            path = out/'table-validation-plan.json'
+            save(path, plan)
+            source = Mock()
+            source.close.side_effect = CommandError(Mock(), ([], {}), ae.MacOSError(-600), None)
+            lost_connection = CommandError(Mock(), ([], {}), ae.MacOSError(-609), None)
+            with (
+                patch('scripts.excel_native.excel_app'),
+                patch('scripts.excel_native.open_book', return_value=source),
+                patch('scripts.excel_native.copied_book', side_effect=lost_connection),
+                patch('traceback.print_exc'),
+                patch('market_rates.failure_summary.record_failure') as diagnostic,
+            ):
+                self.assertEqual(main(['sgd', str(path), '-Retry']), os.EX_TEMPFAIL)
+            source.close.assert_called_once()
+            diagnostic.assert_called_once_with('Excel 进程连接中断（macOS -609）')
+
+    def test_writers_classify_connection_loss_and_board_timeout_as_retryable(self):
         import os
         from scripts.excel_native import CommandError, main
         from aem import ae
@@ -136,10 +185,86 @@ class NativePlanTests(unittest.TestCase):
             ):
                 self.assertEqual(main(['board','plan.json']), os.EX_TEMPFAIL)
             self.assertIn(str(code), diagnostic.call_args.args[0])
-        error = CommandError(command, ([],{}), ae.MacOSError(-50), None)
-        with patch('scripts.excel_native.action_board', side_effect=error):
-            with self.assertRaises(CommandError):
-                main(['board','plan.json'])
+        timeout = CommandError(command, ([],{}), ae.MacOSError(-1712), None)
+        with (
+            patch('scripts.excel_native.action_board', side_effect=timeout),
+            patch('traceback.print_exc'),
+            patch('market_rates.failure_summary.record_failure') as diagnostic,
+        ):
+            self.assertEqual(main(['board','plan.json']), os.EX_TEMPFAIL)
+        diagnostic.assert_called_once_with('挂牌 Excel 写入等待响应超时（macOS -1712）')
+        for operation, code in (('board', -50), ('sgd', -1712), ('sgd', -50)):
+            error = CommandError(command, ([],{}), ae.MacOSError(code), None)
+            with patch(f'scripts.excel_native.action_{operation}', side_effect=error):
+                with self.assertRaises(CommandError):
+                    main([operation,'plan.json'])
+
+    def test_sgd_retry_keeps_saved_report_when_rainbow_write_fails(self):
+        from market_rates.common import load, save
+        from market_rates.table_validation import sha
+        from scripts.excel_native import action_sgd
+
+        with TemporaryDirectory() as folder:
+            out = Path(folder)
+            template = out/'template.xlsx'
+            template.write_bytes(b'frozen template')
+            inputs = out/'validation-inputs.xlsx'
+            inputs.write_bytes(b'frozen inputs')
+            report = out/'report.xlsx'
+            rainbow = out/'rainbow.xlsx'
+            path = out/'table-validation-plan.json'
+            checkpoint = out/'sgd-native-checkpoint.json'
+            plan = {'mode': 'validation_only'}
+            for kind, workbook in (('report', report), ('rainbow', rainbow)):
+                plan.update({f'{kind}_template': str(template), f'{kind}_sha256': sha(template),
+                             f'{kind}_output': str(workbook)})
+            save(path, plan)
+
+            def interrupt_rainbow(*_):
+                rainbow.write_bytes(b'interrupted rainbow')
+                raise RuntimeError('disconnected')
+
+            with (
+                patch('scripts.excel_native.excel_app') as open_excel,
+                patch('scripts.excel_native.open_book'),
+                patch('scripts.excel_native.write_sgd_report', side_effect=lambda *_: report.write_bytes(b'saved report')) as write_report,
+                patch('scripts.excel_native.write_sgd_rainbow', side_effect=interrupt_rainbow) as write_rainbow,
+            ):
+                with self.assertRaisesRegex(RuntimeError, '^disconnected$'):
+                    action_sgd(path, retry=True)
+                self.assertEqual(load(checkpoint), {'plan_sha256': sha(path), 'input_sha256': sha(inputs), 'report': sha(report)})
+                write_rainbow.side_effect = lambda *_: rainbow.write_bytes(b'saved rainbow')
+                action_sgd(path, retry=True)
+                action_sgd(path, retry=True)
+            write_report.assert_called_once()
+            open_excel.assert_called_once()
+            self.assertEqual(write_rainbow.call_count, 2)
+            archived = list(out.glob('incomplete-native-*/*.xlsx'))
+            self.assertEqual([p.read_bytes() for p in archived], [b'interrupted rainbow'])
+            self.assertEqual(load(checkpoint), {'plan_sha256': sha(path), 'input_sha256': sha(inputs),
+                                               'report': sha(report), 'rainbow': sha(rainbow)})
+
+    def test_board_retry_keeps_verified_report(self):
+        from market_rates.board_wide_plan import board_write_identity
+        from market_rates.common import save
+        from market_rates.table_validation import sha
+        from scripts.run_board_wide import write_board_copies
+
+        with TemporaryDirectory() as folder:
+            out = Path(folder)
+            plan = out/'table-validation-plan.json'
+            report, rainbow = out/'report.xlsx', out/'rainbow.xlsx'
+            report.write_bytes(b'verified report')
+            rainbow.write_bytes(b'partial rainbow')
+            (out/'board-inputs.xlsx').write_bytes(b'inputs')
+            save(plan, {'report_output': str(report), 'rainbow_output': str(rainbow)})
+            save(out/'board-native-checkpoint.json', {'inputs': board_write_identity(plan),
+                 'workbooks': {'report': {'sha256': sha(report), 'check': {'passed': True}}}})
+            with patch('scripts.run_board_wide.run_step', return_value=0):
+                write_board_copies(out, {}, ['excel'], {})
+            self.assertEqual(report.read_bytes(), b'verified report')
+            self.assertFalse(rainbow.exists())
+            self.assertEqual([item.read_bytes() for item in out.glob('interrupted-excel/*/*')], [b'partial rainbow'])
 
     def test_board_copy_retries_connection_loss_once_and_archives_partial_copies(self):
         import os
@@ -165,15 +290,26 @@ class NativePlanTests(unittest.TestCase):
 
             with (
                 patch('scripts.run_board_wide.run_step', side_effect=run_writer) as attempted,
-                patch('scripts.run_board_wide.sleep') as delay,
+                patch('scripts.platform_runtime.sleep') as delay,
             ):
                 with self.assertRaises(StepFailure):
                     write_board_copies(out, state, ['excel'], {})
             self.assertEqual(attempted.call_count, 2)
-            delay.assert_called_once()
+            delay.assert_called_once_with(15)
             self.assertEqual(state['completed'], ['报价输入'])
             self.assertEqual([Path(p).read_bytes() for p in state['interrupted_excel_copies']],
                              [b'previous interrupted copy', b'first retryable interruption'])
+
+    def test_excel_write_can_allow_two_independent_disconnections(self):
+        import os
+        from unittest.mock import call
+        from scripts.platform_runtime import retry_excel_write
+
+        run = Mock(side_effect=[os.EX_TEMPFAIL, os.EX_TEMPFAIL, 0])
+        with patch('scripts.platform_runtime.sleep') as delay:
+            retry_excel_write(run, retries=2, delay_seconds=15)
+        self.assertEqual(run.call_args_list, [call((0, os.EX_TEMPFAIL)), call((0, os.EX_TEMPFAIL)), call((0,))])
+        self.assertEqual(delay.call_args_list, [call(15), call(15)])
 
     def test_cleanup_format_spans_cover_exact_updated_cells(self):
         from scripts.excel_native import contiguous_update_spans

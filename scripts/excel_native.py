@@ -11,7 +11,6 @@ import re
 import sys
 import uuid
 from typing import Iterator
-from decimal import Decimal
 
 # PyPI's appscript wheel intentionally keeps its packages beneath ``aeosa``.
 # Add that directory explicitly so xlwings' macOS engine can import ``aem``.
@@ -24,6 +23,9 @@ if sys.platform == "darwin":
 import xlwings as xw
 from appscript import k as appscript_kw, mactypes
 from appscript.reference import CommandError
+from market_rates.sgd_rainbow import group_description, write_sgd_rainbow
+
+BOARD_FORMULA_TIMEOUT_SECONDS = 180
 
 
 @contextmanager
@@ -45,6 +47,16 @@ def excel_app() -> Iterator[xw.App]:
             # existing user's Excel when an Apple Event cleanup fails.
             try:app.kill()
             except Exception:pass
+
+
+def close_failed_books(*books):
+    """Do not replace a write/check failure with another Apple Event error."""
+    for book in books:
+        if book is not None:
+            try:
+                book.close()
+            except Exception:
+                pass
 
 
 def open_book(app: xw.App, path: str | Path, *, readonly: bool = False) -> xw.Book:
@@ -87,9 +99,18 @@ def cell(sheet, row: int, col: int):
     return sheet.range(f"{xw.utils.col_name(col)}{row}")
 
 
-def set_formula(target, value) -> None:
+def cell_block(sheet, start, end):
+    """Build the range address locally, as for a single cell."""
+    return sheet.range(f'{xw.utils.col_name(start[1])}{start[0]}:{xw.utils.col_name(end[1])}{end[0]}')
+
+
+def set_formula(target, value, *, timeout=None) -> None:
     """Matrix writes avoid Mac Excel silently ignoring long scalar formulas."""
-    target.formula=[[value]] if isinstance(value,str) else value
+    matrix = [[value]] if isinstance(value, str) else value
+    if timeout is None:
+        target.formula = matrix
+    else:
+        target.api.formula.set(matrix, timeout=timeout)
 
 
 def plan_array_value(value):
@@ -129,7 +150,7 @@ def assign_cells(sheet, entries, expected_key="expected", number_format="0.0000%
 
 
 def merge(sheet, r1: int, c1: int, r2: int, c2: int):
-    area = sheet.range((r1, c1), (r2, c2))
+    area = cell_block(sheet, (r1, c1), (r2, c2))
     area.api.unmerge()
     if (r1, c1) != (r2, c2):
         anchor = cell(sheet, r1, c1)
@@ -333,50 +354,6 @@ def write_sparse_formulas(sheet,column,updates):
     set_formula(area,values);area.number_format='0.00%'
 
 
-def style_new_sgd_rainbow_groups(sheet,groups):
-    """New tenor triples inherit a complete usable layout, not default widths."""
-    new=[group for group in groups if int(group['col'])>21]
-    if not new:return
-    sample=clone_sheet(sheet,sheet.book,'_sgd_style_temp')
-    try:
-        sample.used_range.api.unmerge()
-        for group in new:
-            col=int(group['col']);last=int(group['last_row'])
-            copy_formats(sample.range('A2:C2'),sheet.range((2,col),(2,col+2)))
-            for offset,width in enumerate((19,22,50)):sheet.api.columns[col+offset].column_width.set(width)
-            sheet.range((3,col),(last,col+2)).api.unmerge()
-            for row in range(3,last+1):copy_formats(sample.range('A3:C3'),sheet.range((row,col),(row,col+2)))
-            area=sheet.range((3,col),(last,col+2));area.wrap_text=True;area.api.vertical_alignment.set(appscript_kw.vertical_alignment_center)
-            from market_rates.report_format import fitted_height
-            for row in range(3,last+1):
-                height=fitted_height([cell(sheet,row,col+2).value],[50],72)
-                sheet.api.rows[row].row_height.set(max(float(cell(sheet,row,col).row_height or 0),height))
-            for label in group.get('bank_labels',[]):
-                merge(sheet,int(label['start']),col,int(label['end']),col);cell(sheet,int(label['start']),col).value=label['bank']
-    finally:sample.delete()
-
-
-def restore_sgd_rainbow_rate_fills(sheet,groups,template):
-    """Restore the template rate fill on inserted rows in existing tenor groups."""
-    from openpyxl import load_workbook
-    book=load_workbook(template,data_only=False,read_only=False)
-    try:
-        baseline=book['SGD Promotional Rate']
-        for group in groups:
-            col=int(group['col'])
-            if col>baseline.max_column:continue
-            sample=baseline.cell(3,col+1).fill
-            color=sample.fgColor
-            if sample.fill_type!='solid' or color.type!='rgb' or not color.rgb:continue
-            hex_color=color.rgb[-6:]
-            rgb=tuple(int(hex_color[i:i+2],16) for i in (0,2,4))
-            for block in group['blocks']:
-                if not block.get('group'):continue
-                for offset in range(len(block['group']['details'])):
-                    sheet.range((int(block['target_start'])+offset,col+1)).color=rgb
-    finally:book.close()
-
-
 def put(sheet, entries) -> None:
     for item in entries:
         dest = sheet.range(item["address"])
@@ -432,15 +409,22 @@ def clone_sheet(sheet, book, name: str):
     return copied
 
 
-def action_board(plan_path: Path, writer="board") -> None:
+def action_board(plan_path: Path, writer="board", retry=False) -> None:
     from market_rates.common import save
+    from market_rates.board_wide_plan import board_write_identity, retained_board_checks
+    from market_rates.table_validation import sha
     plan = json.loads(plan_path.read_text(encoding="utf-8-sig"))
     out = plan_path.parent
-    checks = []
+    ready = retained_board_checks(plan_path, plan) if retry else {}
+    if len(ready) == 2:
+        save(out/'native-checks.json', [entry['check'] for entry in ready.values()])
+        return
     with excel_app() as app:
         inputs = open_book(app, out / "board-inputs.xlsx", readonly=True)
         try:
             for kind in ("report", "rainbow"):
+                if kind in ready:
+                    continue
                 template=Path(plan[f"{kind}_template"]);prepared=None
                 if kind=='report' and any(h.get('extensions') for h in plan['histories']):
                     from market_rates.quote_layout import prepare_board_layout
@@ -466,30 +450,32 @@ def action_board(plan_path: Path, writer="board") -> None:
                             for insert in sorted(matrix["inserts"], key=lambda x: int(x["before"]), reverse=True):
                                 insert_rows(sheet,int(insert['before']),int(insert['count']))
                             lastcol=max([nc]+[h['col'] for h in matrix.get('extra_headers',[])])
-                            block_area=sheet.range((3,bc),(int(matrix["end"]),lastcol));block_area.api.unmerge();block_area.clear_contents()
+                            block_area=cell_block(sheet,(3,bc),(int(matrix["end"]),lastcol));block_area.api.unmerge();block_area.clear_contents()
                             for group in matrix["groups"]:
                                 row = int(group["target_row"])
                                 first = row
                                 for item in group["rows"]:
                                     src = int(item["source_row"])
-                                    sample.range((src, bc), (src, nc)).copy(destination=sheet.range((row, bc), (row, nc)))
+                                    cell_block(sample,(src,bc),(src,nc)).copy(destination=cell_block(sheet,(row,bc),(row,nc)))
                                     values=[None]*(lastcol-bc+1)
                                     values[ac-bc]="'"+str(item['amount']);values[nc-bc]="'"+str(item['note'])
                                     pending_checks.extend([(sheet,row,ac,str(item['amount'])),(sheet,row,nc,str(item['note']))])
                                     for entry in item["values"]:
                                         values[int(entry['col'])-bc]=plan_array_value(entry.get('formula'))
                                         pending_checks.append((sheet,row,int(entry["col"]),entry["expected"]))
-                                    set_formula(sheet.range((row,bc),(row,lastcol)),[values])
-                                    sheet.range((row,ac+1),(row,nc-1)).number_format='0.0000%'
-                                    if lastcol>nc:sheet.range((row,nc+1),(row,lastcol)).number_format='0.0000%'
-                                    sheet.range((row, ac), (row, nc)).wrap_text = True
-                                    sheet.api.rows[row].row_height.set(60)
+                                    set_formula(cell_block(sheet,(row,bc),(row,lastcol)),[values],
+                                                timeout=BOARD_FORMULA_TIMEOUT_SECONDS)
                                     row += 1
+                                cell_block(sheet,(first,ac+1),(row-1,nc-1)).number_format='0.0000%'
+                                if lastcol>nc:cell_block(sheet,(first,nc+1),(row-1,lastcol)).number_format='0.0000%'
+                                captions=cell_block(sheet,(first,ac),(row-1,nc))
+                                captions.wrap_text = True
+                                captions.row_height = 60
                                 merge(sheet, first, bc, row - 1, bc)
                                 cell(sheet, first, bc).value = group["label"]
                             sheet.api.columns[ac].column_width.set(36)
                             sheet.api.columns[nc].column_width.set(58)
-                            sheet.range((3, bc), (int(matrix["end"]), nc)).font.size = 10
+                            cell_block(sheet,(3,bc),(int(matrix["end"]),nc)).font.size = 10
                             sample.delete()
                             cell(sheet, 1, bc).value = f"{matrix['currency']}挂牌 {plan['as_of']}；银行来源日期及待核项见本期明细"
                             date_col = 15 if matrix["currency"] == "SGD" else 10
@@ -520,8 +506,8 @@ def action_board(plan_path: Path, writer="board") -> None:
                                     int(history["old_max_row"]),
                                 ):
                                     copy_formats(
-                                        sheet.range((first, cc + 1), (last, cc + 1)),
-                                        sheet.range((first, cc), (last, cc)),
+                                        cell_block(sheet,(first,cc+1),(last,cc+1)),
+                                        cell_block(sheet,(first,cc),(last,cc)),
                                     )
                                 for row in range(1, int(history["old_max_row"]) + 1):
                                     if not cell(sheet, row, cc).api.merge_cells.get(): cell(sheet, row, cc).value = "-"
@@ -544,8 +530,8 @@ def action_board(plan_path: Path, writer="board") -> None:
                                     for first_col, last_col in ((1, bc - 1), (bc + 1, used_columns)):
                                         if first_col > last_col:
                                             continue
-                                        source_row = sheet.range((anchor, first_col), (anchor, last_col))
-                                        destination_row = sheet.range((destrow, first_col), (destrow, last_col))
+                                        source_row = cell_block(sheet,(anchor,first_col),(anchor,last_col))
+                                        destination_row = cell_block(sheet,(destrow,first_col),(destrow,last_col))
                                         source_row.copy(destination=destination_row)
                                         destination_row.clear_contents()
                                     cell(sheet, destrow, bc + 1).value = str(item["rows"][offset]["amount"])
@@ -581,22 +567,23 @@ def action_board(plan_path: Path, writer="board") -> None:
                                 col, start, end = int(block["col"]), int(block["start"]), int(block["end"])
                                 header=int(block.get("header",start-1))
                                 for offset,value in enumerate((block['tenor'],'Highest Rate','Amount')):cell(sheet,header,col+offset).value=value
-                                block_area=sheet.range((start,col),(end,col+2));block_area.api.unmerge();block_area.clear_contents()
+                                block_area=cell_block(sheet,(start,col),(end,col+2));block_area.api.unmerge();block_area.clear_contents()
                                 for group in block["groups"]:
                                     row = int(group["target_row"])
                                     values=[]
                                     for item in group["rows"]:
                                         source = int(item["source_row"])
                                         stylecol=int(block.get("style_col",col))
-                                        sample.range((source, stylecol), (source, stylecol + 2)).copy(destination=sheet.range((row, col), (row, col + 2)))
+                                        cell_block(sample,(source,stylecol),(source,stylecol+2)).copy(destination=cell_block(sheet,(row,col),(row,col+2)))
                                         values.append([None,plan_array_value(item['formula']),"'"+str(item['amount'])])
                                         pending_checks.append((sheet,row,col+1,item["expected"]))
                                         pending_checks.append((sheet,row,col+2,str(item['amount'])))
                                         row += 1
                                     first=int(group['target_row'])
-                                    set_formula(sheet.range((first,col),(row-1,col+2)),values)
-                                    sheet.range((first,col+1),(row-1,col+1)).number_format='0.0000%'
-                                    sheet.range((first,col),(row-1,col+2)).row_height=96
+                                    set_formula(cell_block(sheet,(first,col),(row-1,col+2)),values,
+                                                timeout=BOARD_FORMULA_TIMEOUT_SECONDS)
+                                    cell_block(sheet,(first,col+1),(row-1,col+1)).number_format='0.0000%'
+                                    cell_block(sheet,(first,col),(row-1,col+2)).row_height=96
                                     merge(sheet, int(group["target_row"]), col, row - 1, col)
                                     cell(sheet, int(group["target_row"]), col).value = group["label"]
                             sample.delete()
@@ -620,8 +607,11 @@ def action_board(plan_path: Path, writer="board") -> None:
                             check_value(target.value,entry["expected"],"Rainbow fixed "+entry["address"])
                     # Excel only updates the working copy; templates and source books stay untouched.
                     book.save()
-                    checks.append({"kind": kind, "passed": True, "sheet_count": len(book.sheets)})
+                    check = {'kind': kind, 'passed': True, 'sheet_count': len(book.sheets)}
                     book.close()
+                    ready[kind] = {'check': check, 'sha256': sha(plan[kind+'_output'])}
+                    save(out/'board-native-checkpoint.json',
+                         {'inputs': board_write_identity(plan_path), 'workbooks': ready})
                 except BaseException:
                     try: book.close()
                     except Exception: pass
@@ -634,7 +624,7 @@ def action_board(plan_path: Path, writer="board") -> None:
             raise
         else:
             inputs.close()
-    save(out / "native-checks.json", checks)
+    save(out/'native-checks.json', [ready[kind]['check'] for kind in ('report', 'rainbow')])
 
 
 def action_board_repair(plan_path: Path) -> None:
@@ -719,27 +709,48 @@ def action_scrub_sgd(manifest_path: Path) -> None:
 
 
 def action_check_delivery(manifest_path: Path, out: Path) -> None:
-    import hashlib
     import shutil
-    from market_rates.common import save
-    document = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-    results = []
-    with excel_app() as app:
-        for kind, original in document["files"].items():
-            path = Path(original).resolve()
-            before = hashlib.sha256(path.read_bytes()).hexdigest()
-            copy = out.parent / (kind + "-readonly-check-" + uuid.uuid4().hex + ".xlsx")
-            if copy.exists(): raise FileExistsError(f"Fresh check directory required: {copy}")
+    from tempfile import TemporaryDirectory
+    from market_rates.common import load, save
+    from market_rates.table_validation import sha
+
+    files = {kind: Path(path).resolve() for kind, path in load(manifest_path)['files'].items()}
+    hashes = {kind: sha(path) for kind, path in files.items()}
+    paths = {kind: str(path) for kind, path in files.items()}
+    if out.exists():
+        completed = load(out)
+        if completed.get('passed') and completed.get('hashes') == hashes and completed.get('paths') == paths:
+            return
+    checkpoint = out.with_suffix('.progress.json')
+    prior = load(checkpoint) if checkpoint.exists() else {}
+    checks = prior['checks'] if prior.get('hashes') == hashes and prior.get('paths') == paths else {}
+    for kind, path in files.items():
+        if kind in checks:
+            continue
+        with TemporaryDirectory(prefix='.native-open-', dir=out.parent) as directory:
+            copy = Path(directory) / 'workbook.xlsx'
             shutil.copy2(path, copy)
             copy.chmod(0o444)
-            book = open_book(app, copy, readonly=True)
-            try:
-                if not book.api.read_only.get(): raise AssertionError(f"Read only open failed: {kind}")
-                results.append({"name": kind, "path": str(path), "sheet_count": len(book.sheets), "passed": True})
-            finally: book.close()
-            if hashlib.sha256(path.read_bytes()).hexdigest() != before: raise AssertionError(f"Original changed: {kind}")
-            copy.chmod(0o644); copy.unlink()
-    save(out, {"passed": True, "file_count": len(results), "checks": results})
+            with excel_app() as app:
+                book = open_book(app, copy, readonly=True)
+                try:
+                    if not book.api.read_only.get():
+                        raise AssertionError(f'Read only open failed: {kind}')
+                    count = len(book.sheets)
+                except BaseException:
+                    close_failed_books(book)
+                    raise
+                else:
+                    book.close()
+        if sha(path) != hashes[kind]:
+            raise AssertionError(f'Original changed: {kind}')
+        checks[kind] = {'name': kind, 'path': str(path), 'sheet_count': count, 'passed': True}
+        save(checkpoint, {'hashes': hashes, 'paths': paths, 'checks': checks})
+    if any(sha(path) != hashes[kind] for kind, path in files.items()):
+        raise ValueError('Delivery workbooks changed during native verification')
+    save(out, {'passed': True, 'file_count': len(checks), 'checks': list(checks.values()),
+               'hashes': hashes, 'paths': paths})
+    checkpoint.unlink(missing_ok=True)
 
 
 def action_premier_checks(manifest_path: Path, out: Path) -> None:
@@ -866,31 +877,64 @@ def action_native_styles(plan_path: Path) -> None:
 
 
 def action_weekly_preview(plan_path: Path) -> None:
-    plan=json.loads(plan_path.read_text(encoding="utf-8-sig"));out=plan_path.parent
+    from market_rates.common import load, save
+    from market_rates.table_validation import sha
+    plan = load(plan_path)
+    out = plan_path.parent
+    fingerprint = {key: sha(plan[key]) for key in ('report_output', 'rainbow_output')}
+    checkpoint = out/'weekly-preview-checkpoint.json'
+    prior = load(checkpoint) if checkpoint.exists() else {}
+    complete = prior['previews'] if prior.get('inputs') == fingerprint else {}
+
+    def already_saved(path):
+        return path.name in complete and path.is_file() and sha(path) == complete[path.name]
+
+    def preview(sheet, area, path):
+        export_preview(sheet, area, path, save_source=False)
+        complete[path.name] = sha(path)
+        save(checkpoint, {'inputs': fingerprint, 'previews': complete})
+    from market_rates.report_xml import address
+    rainbow_jobs = [(group, out/('rainbow-'+group['tenor'].lower()+'.pdf'))
+                    for group in plan['rainbow_groups'] if group['tenor'] in ('1M', '18M', '24M')]
+    rainbow_jobs = [(group, path) for group, path in rainbow_jobs if not already_saved(path)]
+    report_jobs = [(group, out/('quote-maybank-'+group['display_tenor'].lower()+'.pdf'))
+                   for group in plan['groups'] if group['bank'] == 'Maybank']
+    report_jobs = [(group, path) for group, path in report_jobs if not already_saved(path)]
+    if not (rainbow_jobs or report_jobs):
+        return
     with excel_app() as app:
-        rainbow=open_book(app,plan["rainbow_output"],readonly=True)
-        try:
-            sheet=rainbow.sheets["SGD Promotional Rate"]
-            for tenor in ("1M","18M","24M"):
-                group=next((g for g in plan["rainbow_groups"] if g["tenor"]==tenor),None)
-                if group:
-                    col=int(group["col"]);bottom=int(group["last_row"])
-                    export_preview(sheet,f"{sheet.range((2,col)).address.split('!')[-1]}:{sheet.range((bottom,col+2)).address.split('!')[-1]}",out/('rainbow-'+tenor.lower()+'.pdf'),save_source=False)
-        finally:rainbow.close()
-        report=open_book(app,plan["report_output"],readonly=True)
-        try:
-            sheet=report.sheets["SGD促销"]
-            for group in (g for g in plan["groups"] if g["bank"]=="Maybank"):
-                first=int(group["report_row"]);last=first+len(group["input_rows"])-1
-                # Include whole merged bank/rate cells rather than clipping
-                # the bottom of a group that has fewer current input rows.
-                for row in (first,last):
-                    for col in range(1,6):
-                        merged=cell(sheet,row,col).merge_area
-                        top=int(merged.row);bottom=top+int(merged.rows.count)-1
-                        first=min(first,top);last=max(last,bottom)
-                export_preview(sheet,f"A{first}:E{last}",out/('quote-maybank-'+group["display_tenor"].lower()+'.pdf'),save_source=False)
-        finally:report.close()
+        if rainbow_jobs:
+            rainbow = open_book(app, plan['rainbow_output'], readonly=True)
+            try:
+                sheet = rainbow.sheets['SGD Promotional Rate']
+                for group, path in rainbow_jobs:
+                    col = int(group['col'])
+                    preview(sheet, f"{address(2, col)}:{address(int(group['last_row']), col+2)}", path)
+            except BaseException:
+                close_failed_books(rainbow)
+                raise
+            else:
+                rainbow.close()
+        if report_jobs:
+            report = open_book(app, plan['report_output'], readonly=True)
+            try:
+                sheet = report.sheets['SGD促销']
+                for group, path in report_jobs:
+                    first = int(group['report_row'])
+                    last = first + len(group['input_rows']) - 1
+                    # Include the whole bank/rate merge above and below each quote group.
+                    for row in (first, last):
+                        for col in range(1, 6):
+                            merged = cell(sheet, row, col).merge_area
+                            top = int(merged.row)
+                            first = min(first, top)
+                            last = max(last, top + int(merged.rows.count) - 1)
+                    preview(sheet, f'A{first}:E{last}', path)
+            except BaseException:
+                close_failed_books(report)
+                raise
+            else:
+                report.close()
 
 
 def rebuild_deltas(report, plan):
@@ -1087,12 +1131,26 @@ def action_fx(plan_path: Path, retry: bool = False) -> None:
     plan=upgrade_fx_captions(plan_path);out=plan_path.parent
     checkpoint_path=out/'report-native-checkpoint.json'
     checkpoint=json.loads(checkpoint_path.read_text()) if checkpoint_path.exists() else {}
+    complete_path = out/'fx-native-checkpoint.json'
+    complete = json.loads(complete_path.read_text()) if retry and complete_path.exists() else {}
+    plan_hash = sha(plan_path)
+    if complete.get('plan_sha256') == plan_hash and all(
+        Path(plan[k+'_output']).is_file() and complete.get(k) == sha(plan[k+'_output'])
+        for k in ('report', 'rainbow')
+    ):
+        return
     completed_report=(retry and checkpoint.get('passed') and Path(plan['report_output']).is_file()
                       and checkpoint.get('sha256')==sha(plan['report_output'])
                       and checkpoint.get('plan_sha256')==sha(plan_path))
     for kind in ("report","rainbow"):
         if sha(plan[kind+"_template"])!=plan[kind+"_sha256"]:raise ValueError("FX template hash changed")
-        if Path(plan[kind+"_output"]).exists() and not (kind=='report' and completed_report):raise FileExistsError("FX output exists: "+plan[kind+"_output"])
+        target = Path(plan[kind+'_output'])
+        if target.exists() and not (kind == 'report' and completed_report):
+            if not retry or target.parent.resolve() != out.resolve() or target.is_symlink():
+                raise FileExistsError('FX output exists: ' + str(target))
+            archive = out/'interrupted-excel'/uuid.uuid4().hex
+            archive.mkdir(parents=True)
+            target.rename(archive/target.name)
     checks=[]
     with excel_app() as app:
         inputs=open_book(app,out/"fx-inputs.xlsx",readonly=True)
@@ -1212,7 +1270,11 @@ def action_fx(plan_path: Path, retry: bool = False) -> None:
                         export_preview(preview_sheet,f"{preview_sheet.range((first,bc)).address}:{preview_sheet.range((last,cc+2)).address}",out/(h["currency"].lower()+"-promo-preview.pdf"))
                 export_preview(summary,"B27:I38",out/"fx-summary-preview.pdf")
                 export_preview(summary,"B67:P75",out/"other-fx-summary-preview.pdf")
-            finally:report.close()
+            except BaseException:
+                close_failed_books(report)
+                raise
+            else:
+                report.close()
 
             for h in plan["histories"]:
                 saved_report=open_book(app,plan["report_output"])
@@ -1288,8 +1350,14 @@ def action_fx(plan_path: Path, retry: bool = False) -> None:
             for title in plan.get("extra_titles",[]):
                 row=int(title["row"]);export_preview(sheet,f"A{row}:O{row+3}",out/(title["currency"].lower()+"-extra-rainbow-preview.pdf"))
             rainbow.save()
-        finally:rainbow.close();inputs.close()
+        except BaseException:
+            close_failed_books(rainbow, inputs)
+            raise
+        else:
+            rainbow.close()
+            inputs.close()
     save(out/"native-checks.json",[{"name":"FX report and rainbow formula readback","passed":True}])
+    save(complete_path, dict(plan_sha256=plan_hash, **{k: sha(plan[k+'_output']) for k in ('report', 'rainbow')}))
 
 
 def action_board_cleanup(plan_path: Path, report_output: Path) -> None:
@@ -1417,36 +1485,6 @@ def action_board_cleanup(plan_path: Path, report_output: Path) -> None:
     save(out/"delta-rebuild.json",delta_results);save(out/"sgd-delta-rebuild.json",sgd_results)
 
 
-def group_description(detail, bank_dates, manual_note=None):
-    short={"rhb-sgd-promo":"定存促销","cimb-sgd-online":"普通在线","cimb-wwfd-online":"Why Wait",
-           "cimb-preferred-welcome":"Preferred迎新","hlf-branch-promo":"普通促销","hlf-digital-promo":"定存促销",
-           "boc-sgd-welcome":"新客户促销","singapura-sgd-online":"Vivid在线定存","maybank-sgd-bundle":"存款组合促销"}.get(detail.get("product_id"),"定存促销")
-    short=detail.get('product_name') or short
-    channels={"online":"在线","branch":"分行","branch_or_online":"分行/在线","online_banking|sc_mobile":"网银/SC Mobile",
-              "branch_or_mobile":"分行/手机","branch_or_instruction":"分行/指令表单","staff_instruction":"分行/客户经理指令","hlf_digital":"HLF Digital"}
-    audience={"premier_elite":"Premier Elite","premier_wealth":"Premier(财富/FX)","premier_standard":"Premier(无财富持仓)"}.get(detail.get("audience"),detail.get("audience","待核"))
-    minimum=detail.get("amount_min");maximum=detail.get("amount_max")
-    amount="金额待核" if minimum is None else "S$"+format(Decimal(str(minimum)),",.2f").rstrip("0").rstrip(".")
-    if maximum is not None:amount+=" - "+("" if detail.get("max_inclusive") else "<")+format(Decimal(str(maximum)),",.2f").rstrip("0").rstrip(".")
-    else:amount+="起"
-    extra=";新资金" if detail.get("fresh_funds")=="yes" else ""
-    if detail.get("rate_basis")=="unknown":extra+=";计息口径待核"
-    if detail.get("bank")=="HLF" and detail.get("tenor_value")==8:extra+=";实际8个月"
-    if detail.get("bank")=="CITI":extra+=";客户资格见明细"
-    if detail.get("product_id")=="singapura-sgd-online":extra+=";须有Vivid储蓄账户"
-    if detail.get("product_id")=="singapura-sgd-promo":extra+=";须有储蓄账户(新开S$200)"
-    if detail.get("reference_quote") or (detail.get("bank")=="BOC" and detail.get("valid_from") and detail.get("valid_to")):
-        extra+=f"\n公告期 {detail.get('valid_from')}–{detail.get('valid_to')}"
-    if detail.get("product_id")=="maybank-sgd-bundle":
-        terms=detail.get("conditions","")
-        for pattern, replacement in ((r"组合有效年利率：([\d.]+)%",r"\n组合有效年利率\1%"),(r"附加存款比例：([\d.]+)%",r";须另存\1%并锁定")):
-            terms=re.sub(pattern,replacement,terms)
-        extra+=terms
-    note=f"\n{manual_note}" if manual_note else ""
-    rate=Decimal(str(detail.get("rate_pct",0)))
-    return f"{short} / {audience} / {rate:.2f}%\n{detail.get('tenor_value')}{detail.get('tenor_unit')}; {amount}; {channels.get(detail.get('channel'),detail.get('channel','渠道待核'))}{extra}{note}"
-
-
 def rate_formula(input_sheet: str, rows) -> str:
     if not rows:return '="-"'
     return "=MAX("+",".join(f"'{input_sheet}'!H{int(row)}" for row in rows)+")"
@@ -1483,177 +1521,166 @@ def remove_quote_icons(book, sheet_name: str, column: int = 3) -> None:
     os.replace(temp,path)
 
 
-def action_sgd(plan_path: Path, retry: bool = False) -> None:
-    from market_rates.common import save
-    from market_rates.table_validation import sha
-    plan=json.loads(plan_path.read_text(encoding="utf-8-sig"));out=plan_path.parent
-    if plan.get("mode")!="validation_only":raise ValueError("Only validation workbooks may be generated")
-    receipt_path=out/'sgd-native-checkpoint.json'
-    receipt=json.loads(receipt_path.read_text()) if receipt_path.exists() else {}
-    if retry and receipt.get('plan_sha256')==sha(plan_path) and all(Path(plan[k+'_output']).is_file() and receipt.get(k)==sha(plan[k+'_output']) for k in ('report','rainbow')):
-        return
-    for kind in ("report","rainbow"):
-        if sha(plan[kind+"_template"])!=plan[kind+"_sha256"]:raise ValueError("Template hash changed before Excel generation")
-        target=Path(plan[kind+"_output"])
-        if target.exists():
-            if not retry:raise FileExistsError(f"Mac validation output exists: {target}; use a fresh run directory")
-            target.resolve().relative_to(out.resolve())
-            archived=out/('incomplete-native-'+datetime.now().strftime('%Y%m%d-%H%M%S%f'));archived.mkdir()
-            target.rename(archived/target.name)
-    details={int(d["input_row"]):d for d in plan["details"]}
+def write_sgd_report(app, source, plan, out):
+    details = {int(row['input_row']): row for row in plan['details']}
     from market_rates.quote_selection import personal_rows
     from market_rates.quote_layout import prepare_sgd_layout
     layout_source=None
     if plan.get('new_sections'):
         layout_source=out/('sgd-layout-'+uuid.uuid4().hex+'.xlsx')
         prepare_sgd_layout(plan['report_template'],plan['new_sections'],layout_source)
-    checks=[]
-    with excel_app() as app:
-        source=open_book(app,out/"validation-inputs.xlsx",readonly=True)
-        report=copied_book(app,layout_source or plan["report_template"],plan["report_output"])
-        if layout_source:layout_source.unlink()
+    report=copied_book(app,layout_source or plan["report_template"],plan["report_output"])
+    if layout_source:layout_source.unlink()
+    sheet=report.sheets["SGD促销"]
+    if int(plan.get("date_column_shift",1)):
+        old_max_row=used_last(sheet,"row")
+        insert_columns(sheet,3)
+        for first,last in inserted_column_copy_segments(Path(plan["report_template"]),"SGD促销",3,old_max_row):
+            copy_formats(sheet.range((first,4),(last,4)),sheet.range((first,3),(last,3)))
+    for addr in plan["current_cells"]:
+        r=int(re.sub(r"[A-Z]","",addr));dest=cell(sheet,r,3)
         try:
-            sheet=report.sheets["SGD促销"]
-            if int(plan.get("date_column_shift",1)):
-                old_max_row=used_last(sheet,"row")
-                insert_columns(sheet,3)
-                for first,last in inserted_column_copy_segments(Path(plan["report_template"]),"SGD促销",3,old_max_row):
-                    copy_formats(sheet.range((first,4),(last,4)),sheet.range((first,3),(last,3)))
-            for addr in plan["current_cells"]:
-                r=int(re.sub(r"[A-Z]","",addr));dest=cell(sheet,r,3)
-                try:
-                    area=dest.merge_area
-                    if area.column==3:area.value="-"
-                except Exception:dest.value="-"
-            for row in plan["date_rows"]:
-                target=cell(sheet,int(row),3)
-                set_formula(target,"=$C$3" if int(row)!=3 else None)
-                if int(row)==3:target.value=datetime.fromisoformat(plan["as_of"])
-                target.number_format="yyyy-mm-dd"
-            # A reference row supplies the complete border, font and alignment for new quotes.
-            style_row=int(plan.get("style_row") or 54)
-            style=sheet.range((style_row,1),(style_row,3))
-            for item in sorted(plan["report_inserts"],key=lambda x:(int(x["at"]),int(x['target_start'])),reverse=True):
-                at,count=int(item["at"]),int(item["count"])
-                insert_rows(sheet,at,count)
-                for i in range(count):
-                    style.copy(destination=sheet.range((at+i,1),(at+i,3)))
-            source.sheets[0].copy(after=report.sheets[-1])
-            if report.sheets[-1].name!=plan["input_sheet"]:raise ValueError("Input sheet name collision")
-            for update in plan["report_updates"]:
-                group=update.get("group");start=int(update["target_start"]);height=int(update["target_end"])-start+1
-                if group:
-                    bankcell=cell(sheet,start,1);prior=cell(sheet,start,4).value
-                    merge(sheet,start,3,start+height-1,3).value="-"
-                    # Current quote captions are rebuilt completely. Old tiers
-                    # remain in historical date columns, never in current B.
-                    sheet.range((start,2),(start+height-1,2)).api.unmerge()
-                    sheet.range((start,2),(start+height-1,2)).clear_contents()
-                    n=len(group["details"]);main_rows=personal_rows(group['details'])
-                    if n>1:merge(sheet,start,3,start+n-1,3)
-                    rate=cell(sheet,start,3);set_formula(rate,rate_formula(plan["input_sheet"],main_rows));rate.number_format="0.00%";rate.font.api.strikethrough.set(False)
-                    for j,d in enumerate(group["details"]):
-                        note=group_description(d,plan.get("bank_dates",{}),plan.get("manual_notes",{}).get(group["id"]))
-                        desc=cell(sheet,start+j,2);desc.value=note;desc.wrap_text=True;desc.font.size=11;desc.font.api.strikethrough.set(False)
-                        sheet.api.rows[start+j].row_height.set(90 if (d.get("reference_quote") or d.get("bank")=="BOC" or plan.get("manual_notes",{}).get(group["id"])) else 42)
-                    status=("已人工确认；沿用已核验采集结果" if group.get("human_reviewed") else
-                            "新增独立产品行（待复核）" if update["start"]==0 else
-                            "本周已检查，数字未调整（待复核）" if group['main_pct'] is not None and isinstance(prior,(int,float)) and abs(float(prior)-float(group["main_pct"])/100)<1e-10 else "本周已检查，数字调整（待复核）")
-                    cell(sheet,start,2).value=(cell(sheet,start,2).value or "")+f"\n{status}；证据 {plan.get('bank_dates',{}).get(group['bank'],'待核')}"
-                    if group.get("bank")=="Maybank":sheet.api.rows[start].row_height.set(80)
-                    if update.get("new_bank"):
-                        if n>1:merge(sheet,start,1,start+n-1,1)
-                        bankcell.value=group["bank"]
-                elif update.get("missing_status"):
-                    cell(sheet,start,2).value=update["missing_status"]+"；本期不参与报价比较";cell(sheet,start,2).wrap_text=True
-                else:
-                    sheet.range((start,2),(start+height-1,2)).api.unmerge()
-                    sheet.range((start,2),(start+height-1,2)).clear_contents()
-                    cell(sheet,start,2).value='本期无已核验报价'
-            for insert in plan["report_inserts"]:
-                if not insert.get("extension"):
-                    group=insert["group"];start=int(insert["target_start"]);n=len(group["details"])
-                    rows=personal_rows(group['details'])
-                    merge(sheet,start,3,start+n-1,3);set_formula(cell(sheet,start,3),rate_formula(plan["input_sheet"],rows));cell(sheet,start,3).number_format="0.00%"
-                    if insert.get("new_bank"):
-                        merge(sheet,start,1,start+n-1,1);cell(sheet,start,1).value=group["bank"]
-                    for j,d in enumerate(group["details"]):cell(sheet,start+j,2).value=group_description(d,plan.get("bank_dates",{}))
-            for item in plan.get("bank_merges",[]):
-                merge(sheet,int(item["start"]),1,int(item["end"]),1);cell(sheet,int(item["start"]),1).value=item["bank"]
-            for item in plan["deltas"]:set_formula(cell(sheet,int(item["row"]),int(item["col"])),item["formula"])
-            sheet.range("A1").value=f"{plan['as_of']} {plan['collection_label']}（待复核；各行注明证据日；其余本期为-）"
-            summary=report.sheets["最高报价汇总 "];summary.range("B2").value="新元促销（"+"/".join(plan["banks"])+"；证据日见明细；其余保留底稿）"
-            for item in plan.get('summary_headers',[]):cell(summary,item['row'],item['col']).value=item['tenor']
-            for item in plan.get('summary_metadata',[]):
-                target=cell(summary,item['row'],item['col']);set_value(target,item['value']);target.wrap_text=True
-                summary.api.rows[item['row']].row_height.set(min(409,max(float(target.row_height or 0),32*len(item['value'].splitlines()))))
-            for item in plan["summary"]:
-                target=cell(summary,int(item["row"]),int(item["col"]))
-                if item["input_rows"]:set_formula(target,rate_formula(plan["input_sheet"],item["input_rows"]));target.number_format="0.00%"
-                else:target.value="-"
-            app.calculate()
-            for group in plan["groups"]:
-                target=cell(sheet,int(group["report_row"]),3)
-                check_value(target.value,float(group["main_pct"])/100 if group['main_pct'] is not None else '-',"SGD main quote "+group["id"])
-            for item in plan["summary"]:
-                if item["input_rows"]:
-                    highest=max(float(details[row]["rate_pct"])/100 for row in item["input_rows"])
-                    check_value(cell(summary,int(item["row"]),int(item["col"])).value,highest,"SGD maximum "+item["bank"]+"/"+item["tenor"])
-            report.save();report.close()
-            saved_report=open_book(app,plan["report_output"])
-            remove_quote_icons(saved_report,"SGD促销",3)
-            rb=copied_book(app,plan["rainbow_template"],plan["rainbow_output"])
+            area=dest.merge_area
+            if area.column==3:area.value="-"
+        except Exception:dest.value="-"
+    for row in plan["date_rows"]:
+        target=cell(sheet,int(row),3)
+        set_formula(target,"=$C$3" if int(row)!=3 else None)
+        if int(row)==3:target.value=datetime.fromisoformat(plan["as_of"])
+        target.number_format="yyyy-mm-dd"
+    # A reference row supplies the complete border, font and alignment for new quotes.
+    style_row=int(plan.get("style_row") or 54)
+    style=sheet.range((style_row,1),(style_row,3))
+    for item in sorted(plan["report_inserts"],key=lambda x:(int(x["at"]),int(x['target_start'])),reverse=True):
+        at,count=int(item["at"]),int(item["count"])
+        insert_rows(sheet,at,count)
+        for i in range(count):
+            style.copy(destination=sheet.range((at+i,1),(at+i,3)))
+    source.sheets[0].copy(after=report.sheets[-1])
+    if report.sheets[-1].name!=plan["input_sheet"]:raise ValueError("Input sheet name collision")
+    for update in plan["report_updates"]:
+        group=update.get("group");start=int(update["target_start"]);height=int(update["target_end"])-start+1
+        if group:
+            bankcell=cell(sheet,start,1);prior=cell(sheet,start,4).value
+            merge(sheet,start,3,start+height-1,3).value="-"
+            # Current quote captions are rebuilt completely. Old tiers
+            # remain in historical date columns, never in current B.
+            sheet.range((start,2),(start+height-1,2)).api.unmerge()
+            sheet.range((start,2),(start+height-1,2)).clear_contents()
+            n=len(group["details"]);main_rows=personal_rows(group['details'])
+            if n>1:merge(sheet,start,3,start+n-1,3)
+            rate=cell(sheet,start,3);set_formula(rate,rate_formula(plan["input_sheet"],main_rows));rate.number_format="0.00%";rate.font.api.strikethrough.set(False)
+            for j,d in enumerate(group["details"]):
+                note=group_description(d,plan.get("manual_notes",{}).get(group["id"]))
+                desc=cell(sheet,start+j,2);desc.value=note;desc.wrap_text=True;desc.font.size=11;desc.font.api.strikethrough.set(False)
+                sheet.api.rows[start+j].row_height.set(90 if (d.get("reference_quote") or d.get("bank")=="BOC" or plan.get("manual_notes",{}).get(group["id"])) else 42)
+            status=("已人工确认；沿用已核验采集结果" if group.get("human_reviewed") else
+                    "新增独立产品行（待复核）" if update["start"]==0 else
+                    "本周已检查，数字未调整（待复核）" if group['main_pct'] is not None and isinstance(prior,(int,float)) and abs(float(prior)-float(group["main_pct"])/100)<1e-10 else "本周已检查，数字调整（待复核）")
+            cell(sheet,start,2).value=(cell(sheet,start,2).value or "")+f"\n{status}；证据 {plan.get('bank_dates',{}).get(group['bank'],'待核')}"
+            if group.get("bank")=="Maybank":sheet.api.rows[start].row_height.set(80)
+            if update.get("new_bank"):
+                if n>1:merge(sheet,start,1,start+n-1,1)
+                bankcell.value=group["bank"]
+        elif update.get("missing_status"):
+            cell(sheet,start,2).value=update["missing_status"]+"；本期不参与报价比较";cell(sheet,start,2).wrap_text=True
+        else:
+            sheet.range((start,2),(start+height-1,2)).api.unmerge()
+            sheet.range((start,2),(start+height-1,2)).clear_contents()
+            cell(sheet,start,2).value='本期无已核验报价'
+    for insert in plan["report_inserts"]:
+        if not insert.get("extension"):
+            group=insert["group"];start=int(insert["target_start"]);n=len(group["details"])
+            rows=personal_rows(group['details'])
+            merge(sheet,start,3,start+n-1,3);set_formula(cell(sheet,start,3),rate_formula(plan["input_sheet"],rows));cell(sheet,start,3).number_format="0.00%"
+            if insert.get("new_bank"):
+                merge(sheet,start,1,start+n-1,1);cell(sheet,start,1).value=group["bank"]
+            for j,d in enumerate(group["details"]):cell(sheet,start+j,2).value=group_description(d)
+    for item in plan.get("bank_merges",[]):
+        merge(sheet,int(item["start"]),1,int(item["end"]),1);cell(sheet,int(item["start"]),1).value=item["bank"]
+    for item in plan["deltas"]:set_formula(cell(sheet,int(item["row"]),int(item["col"])),item["formula"])
+    sheet.range("A1").value=f"{plan['as_of']} {plan['collection_label']}（待复核；各行注明证据日；其余本期为-）"
+    summary=report.sheets["最高报价汇总 "];summary.range("B2").value="新元促销（"+"/".join(plan["banks"])+"；证据日见明细；其余保留底稿）"
+    for item in plan.get('summary_headers',[]):cell(summary,item['row'],item['col']).value=item['tenor']
+    for item in plan.get('summary_metadata',[]):
+        target=cell(summary,item['row'],item['col']);set_value(target,item['value']);target.wrap_text=True
+        summary.api.rows[item['row']].row_height.set(min(409,max(float(target.row_height or 0),32*len(item['value'].splitlines()))))
+    for item in plan["summary"]:
+        target=cell(summary,int(item["row"]),int(item["col"]))
+        if item["input_rows"]:set_formula(target,rate_formula(plan["input_sheet"],item["input_rows"]));target.number_format="0.00%"
+        else:target.value="-"
+    app.calculate()
+    for group in plan["groups"]:
+        target=cell(sheet,int(group["report_row"]),3)
+        check_value(target.value,float(group["main_pct"])/100 if group['main_pct'] is not None else '-',"SGD main quote "+group["id"])
+    for item in plan["summary"]:
+        if item["input_rows"]:
+            highest=max(float(details[row]["rate_pct"])/100 for row in item["input_rows"])
+            check_value(cell(summary,int(item["row"]),int(item["col"])).value,highest,"SGD maximum "+item["bank"]+"/"+item["tenor"])
+    report.save();report.close()
+    saved_report=open_book(app,plan["report_output"])
+    remove_quote_icons(saved_report,"SGD促销",3)
+
+
+def action_sgd(plan_path: Path, retry: bool = False) -> None:
+    from market_rates.common import load, save
+    from market_rates.table_validation import sha
+
+    plan = load(plan_path)
+    if plan.get('mode') != 'validation_only':
+        raise ValueError('Only validation workbooks may be generated')
+    out = plan_path.parent
+    receipt_path = out/'sgd-native-checkpoint.json'
+    plan_hash = sha(plan_path)
+    input_path = out/'validation-inputs.xlsx'
+    kinds = ('report', 'rainbow')
+    receipt = load(receipt_path) if retry and receipt_path.exists() else {}
+    ready = {}
+    if receipt.get('plan_sha256') == plan_hash:
+        for kind in kinds:
+            path = Path(plan[kind+'_output'])
+            if receipt.get(kind) and path.is_file() and receipt[kind] == sha(path):
+                ready[kind] = receipt[kind]
+        if len(ready) == len(kinds) and 'input_sha256' not in receipt:
+            return
+    input_hash = sha(input_path)
+    if receipt.get('input_sha256') != input_hash:
+        ready.clear()
+    if len(ready) == len(kinds):
+        return
+    for kind in kinds:
+        if sha(plan[kind+'_template']) != plan[kind+'_sha256']:
+            raise ValueError('Template hash changed before Excel generation')
+        target = Path(plan[kind+'_output'])
+        if kind not in ready and target.exists():
+            if not retry:
+                raise FileExistsError(f'Mac validation output exists: {target}; use a fresh run directory')
+            target.resolve().relative_to(out.resolve())
+            archived = out/('incomplete-native-'+datetime.now().strftime('%Y%m%d-%H%M%S%f'))
+            archived.mkdir()
+            target.rename(archived/target.name)
+    if 'report' not in ready:
+        with excel_app() as app:
+            source = open_book(app, input_path, readonly=True)
             try:
-                rb.sheets[0].delete() if False else None
-                source.sheets[0].copy(after=rb.sheets[-1])
-                if rb.sheets[-1].name!=plan["input_sheet"]:raise ValueError("Input sheet name collision")
-                group_lookup={item["id"]:item for item in plan["groups"]}
-                target_sheet=rb.sheets["SGD Promotional Rate"]
-                old_last_row=used_last(target_sheet,"row")
-                for rg in plan["rainbow_groups"]:
-                    col=int(rg["col"]);right=col+2;end=max(int(rg["last_row"]),old_last_row)
-                    if col>21:copy_formats(target_sheet.range('A2:C2'),target_sheet.range((2,col),(2,right)))
-                    for offset,value in enumerate((rg['tenor'],'Promo Rate','Condition')):cell(target_sheet,2,col+offset).value=value
-                    block_area=target_sheet.range((3,col),(end,right));block_area.api.unmerge();block_area.clear_contents()
-                    for block in rg["blocks"]:
-                        start=int(block["target_start"]);rows=block["rows"]
-                        if block.get("group"):
-                            group_value=block["group"]
-                            group=group_lookup[group_value] if isinstance(group_value,str) else group_value
-                            for j,d in enumerate(group["details"]):
-                                target=cell(target_sheet,start+j,col+1);set_formula(target,f"='{plan['input_sheet']}'!H{d['input_row']}");target.number_format="0.00%"
-                                cell(target_sheet,start+j,col+2).value=group_description(d,plan.get("bank_dates",{}))
-                                target_sheet.api.rows[start+j].row_height.set(72 if (d.get("reference_quote") or d.get("bank")=="BOC") else 42)
-                        else:
-                            for j,row in enumerate(rows):
-                                if block.get("source_start"):
-                                    target_sheet.range((int(block["source_start"])+j,col),(int(block["source_start"])+j,right)).copy(destination=target_sheet.range((start+j,col),(start+j,right)))
-                                cell(target_sheet,start+j,col+1).value=row[1];cell(target_sheet,start+j,col+2).value=row[2]
-                        merge(target_sheet,start,col,start+len(rows)-1,col)
-                        cell(target_sheet,start,col).value=block["bank"]
-                    for label in rg.get("bank_labels",[]):
-                        merge(target_sheet,int(label["start"]),col,int(label["end"]),col)
-                        cell(target_sheet,int(label["start"]),col).value=label["bank"]
-                style_new_sgd_rainbow_groups(target_sheet,plan['rainbow_groups'])
-                restore_sgd_rainbow_rate_fills(target_sheet,plan['rainbow_groups'],plan['rainbow_template'])
-                rb.sheets["SGD Promotional Rate"].range("A1").value=f"{plan['as_of']} {plan['collection_label']}（待复核；各银行证据日见明细；其余保留底稿；改值后重新生成排序）"
-                app.calculate()
-                for rg in plan["rainbow_groups"]:
-                    for block in rg["blocks"]:
-                        group_id=block.get("group")
-                        if group_id:
-                            group=group_id if isinstance(group_id,dict) else group_lookup[group_id]
-                            group_label=group.get("id",group.get("bank","unknown"))
-                            for offset,detail in enumerate(group["details"]):
-                                check_value(cell(rb.sheets["SGD Promotional Rate"],int(block["target_start"])+offset,int(rg["col"])+1).value,
-                                            float(detail["rate_pct"])/100,"Rainbow quote "+str(group_label))
-                rb.save();rb.close()
-            finally:
-                pass
-            checks.append({"name":"report_and_rainbow_formula_recalculation","passed":True})
-        finally:source.close()
-    save(out/"native-checks.json",checks)
-    save(receipt_path,dict(plan_sha256=sha(plan_path),**{k:sha(plan[k+'_output']) for k in ('report','rainbow')}))
+                write_sgd_report(app, source, plan, out)
+            except BaseException:
+                try:
+                    source.close()
+                except Exception:
+                    pass  # Preserve the original failure on a disconnected session.
+                raise
+            else:
+                source.close()
+        ready['report'] = sha(plan['report_output'])
+        save(receipt_path, dict(plan_sha256=plan_hash, input_sha256=input_hash, report=ready['report']))
+    if 'rainbow' not in ready:
+        write_sgd_rainbow(plan, input_path)
+        ready['rainbow'] = sha(plan['rainbow_output'])
+    if sha(input_path) != input_hash:
+        raise ValueError('SGD workbook inputs changed during generation')
+    save(out/'native-checks.json', [{'name': 'report_calculation_and_rainbow_formula_cache', 'passed': True}])
+    save(receipt_path, dict(plan_sha256=plan_hash, input_sha256=input_hash, **ready))
 
 
 def action_excel_smoke(result: Path) -> None:
@@ -1705,22 +1732,33 @@ def main(argv=None) -> int:
     parser.add_argument("--Out")
     parser.add_argument("-ReportOutput", "--ReportOutput", dest="report_output")
     args = parser.parse_args(argv)
-    if args.operation in ("board","board-batch","board-single"):
-        try:
-            action_board(Path(args.plan_path or args.plan), args.operation)
-        except CommandError as exc:
-            if exc.errornumber not in (-609, -600):
-                raise
-            import traceback
-            from market_rates.failure_summary import record_failure
-            traceback.print_exc()
-            record_failure(f'Excel 进程连接中断（macOS {exc.errornumber}）')
-            return os.EX_TEMPFAIL
+    try:
+        run_operation(args)
+    except CommandError as exc:
+        code = exc.errornumber
+        if code in (-609, -600):
+            reason = 'Excel 进程连接中断'
+        elif code == -1712 and args.operation in ('board', 'board-batch', 'board-single', 'board-cleanup', 'fx', 'weekly-preview', 'check-delivery', 'scrub-sgd'):
+            reason = '挂牌 Excel 写入等待响应超时' if args.operation.startswith('board') else 'Excel 等待响应超时'
+        else:
+            raise
+        import traceback
+        from market_rates.failure_summary import record_failure
+        traceback.print_exc()
+        record_failure(f'{reason}（macOS {code}）')
+        return os.EX_TEMPFAIL
+    return 0
+
+
+def run_operation(args):
+    if args.operation in ('board', 'board-batch', 'board-single'):
+        action_board(Path(args.plan_path or args.plan), args.operation, retry=args.retry)
+    elif args.operation == 'sgd':
+        action_sgd(Path(args.plan_path or args.plan), retry=args.retry)
     elif args.operation=="board-repair":action_board_repair(Path(args.plan_path or args.plan))
     elif args.operation=="fx":action_fx(Path(args.plan_path or args.plan),retry=args.retry)
     elif args.operation=="rebuild-deltas":action_rebuild_deltas(Path(args.plan_path or args.plan))
     elif args.operation=="board-cleanup":action_board_cleanup(Path(args.plan_path or args.plan),Path(args.report_output))
-    elif args.operation=="sgd":action_sgd(Path(args.plan_path or args.plan),retry=args.retry)
     elif args.operation=="style-check":action_native_styles(Path(args.plan_path or args.plan))
     elif args.operation=="weekly-preview":action_weekly_preview(Path(args.plan_path or args.plan))
     elif args.operation == "scrub-sgd":action_scrub_sgd(Path(args.Manifest))
@@ -1732,7 +1770,6 @@ def main(argv=None) -> int:
         action_excel_smoke(Path(args.plan or 'data/excel-smoke.pdf'))
     else:
         raise NotImplementedError(f"{args.operation} writer is not implemented yet")
-    return 0
 
 
 if __name__ == "__main__":

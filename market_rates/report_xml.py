@@ -504,11 +504,14 @@ class StyleMap:
             dst.set('count',str(len(dst)))
         return self.cache[source_id]
 
-    def customize(self, style, *, format_code=None, wrap=None, alignment=None):
-        key = style,format_code,wrap,alignment
+    def customize(self, style, *, format_code=None, wrap=None, alignment=None, fill_style=None):
+        key = style,format_code,wrap,alignment,fill_style
         if key not in self.custom_cache:
             dst = self.root.find(M+'cellXfs')
             xf = deepcopy(dst[int(style)])
+            if fill_style is not None:
+                xf.set('fillId', dst[int(fill_style)].get('fillId', '0'))
+                xf.set('applyFill', '1')
             if format_code is not None:
                 xf.set('numFmtId',str(self.format_id(format_code)))
                 xf.set('applyNumberFormat','1')

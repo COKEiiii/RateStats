@@ -1,6 +1,9 @@
 """Apply the user's compact board layout after native board validation."""
-import argparse,subprocess
-from scripts.platform_runtime import excel_command
+import argparse
+from uuid import uuid4
+from zipfile import BadZipFile
+from scripts.platform_runtime import excel_command,prepare_environment,retry_excel_write
+from market_rates.failure_summary import run_step
 from pathlib import Path
 from market_rates.common import load,save
 from market_rates.board_cleanup import plan
@@ -8,6 +11,8 @@ from scripts.check_board_cleanup import check
 
 def finalize(out):
     out=Path(out).resolve();base=load(out/'table-validation-plan.json')
+    if base.get('pre_cleanup_report') and base.get('cleanup_plan'):
+        return check(base['cleanup_plan'],base['report_output'])
     cleanup_dir=out/'row-cleanup';cleanup_dir.mkdir(exist_ok=True)
     p=plan(base['report_output'],cleanup_dir)
     target=out/(Path(base['report_output']).stem+'_合并金额行.xlsx')
@@ -16,9 +21,17 @@ def finalize(out):
     reusable=False
     if target.exists():
         try:check(cleanup_dir/'board-cleanup-plan.json',target);reusable=True
-        except AssertionError:pass
+        except (AssertionError, BadZipFile):pass
     if not reusable:
-        subprocess.run(excel_command('board-cleanup','-PlanPath',cleanup_dir/'board-cleanup-plan.json','-ReportOutput',target),check=True)
+        command = excel_command('board-cleanup','-PlanPath',cleanup_dir/'board-cleanup-plan.json','-ReportOutput',target)
+        def run(allowed):
+            if target.exists():
+                archive = cleanup_dir/'interrupted-excel'/uuid4().hex
+                archive.mkdir(parents=True)
+                target.rename(archive/target.name)
+            return run_step(command,cwd=Path(__file__).resolve().parents[1],env=prepare_environment(),
+                            name='挂牌合并金额行',allowed=allowed)
+        retry_excel_write(run, delay_seconds=15)
     result=check(cleanup_dir/'board-cleanup-plan.json',target)
     # Keep the pre-compaction mapping for the checks already run. A later run
     # reads row limits from this final plan and actual labels from the workbook.

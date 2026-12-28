@@ -2,17 +2,17 @@
 import argparse,os,webbrowser
 from pathlib import Path
 from datetime import datetime
-from time import sleep
 from market_rates.common import load,save
 from market_rates.failure_summary import run_step
-from market_rates.board_wide_plan import plan,ROOT
+from market_rates.board_wide_plan import plan,retained_board_checks,ROOT
 from scripts.run_board_workflow import runtimes,board_inputs
-from scripts.platform_runtime import excel_command,prepare_environment
+from scripts.platform_runtime import excel_command,prepare_environment,retry_excel_write
 from market_rates.table_validation import sha
 
-def preserve_interrupted_excel_copies(out, plan_data):
+def preserve_interrupted_excel_copies(out, plan_data, *, complete=()):
     """Keep an interrupted native write as evidence before replaying from templates."""
-    existing=[Path(plan_data[k]) for k in ('report_output','rainbow_output') if Path(plan_data[k]).exists()]
+    existing = [Path(plan_data[k+'_output']) for k in ('report','rainbow')
+                if k not in complete and Path(plan_data[k+'_output']).exists()]
     if not existing:return []
     evidence=out/'interrupted-excel'/datetime.now().strftime('%Y%m%d-%H%M%S-%f')
     evidence.mkdir(parents=True)
@@ -26,18 +26,18 @@ def preserve_interrupted_excel_copies(out, plan_data):
     return moved
 
 def write_board_copies(out, state, command, env):
-    plan_data = load(out/'table-validation-plan.json')
-    for attempt in range(2):
-        interrupted = preserve_interrupted_excel_copies(out, plan_data)
+    plan_path = out/'table-validation-plan.json'
+    plan_data = load(plan_path)
+
+    def run(allowed):
+        ready = retained_board_checks(plan_path, plan_data)
+        interrupted = preserve_interrupted_excel_copies(out, plan_data, complete=ready)
         if interrupted:
             state.setdefault('interrupted_excel_copies', []).extend(interrupted)
             save(out/'workflow.json', state)
-        allowed = (0, os.EX_TEMPFAIL) if attempt == 0 else (0,)
-        code = run_step(command, cwd=ROOT, env=env, name='Excel副本', step='Excel副本', allowed=allowed)
-        if code == 0:
-            return
-        print('Excel 进程连接中断，稍后启动新的 Excel 实例重写挂牌副本。', flush=True)
-        sleep(2)
+        return run_step(command, cwd=ROOT, env=env, name='Excel副本', step='Excel副本', allowed=allowed)
+
+    retry_excel_write(run, delay_seconds=15)
 
 
 def main():
@@ -54,7 +54,7 @@ def main():
         if not args.resume:plan(source,out,base)
         state['status']='running';state.pop('error',None);save(out/'workflow.json',state);rt=runtimes()
         env = prepare_environment()
-        for label,cmd in [('报价输入',[rt['validation_python'],'-X','utf8','-m','scripts.build_board_inputs',str(out)]),('Excel副本',excel_command('board','-PlanPath',out/'table-validation-plan.json')),('保存后回读',[rt['validation_python'],'-X','utf8','-m','scripts.check_board_wide','--output',str(out)])]:
+        for label,cmd in [('报价输入',[rt['validation_python'],'-X','utf8','-m','scripts.build_board_inputs',str(out)]),('Excel副本',excel_command('board','-PlanPath',out/'table-validation-plan.json','-Retry')),('保存后回读',[rt['validation_python'],'-X','utf8','-m','scripts.check_board_wide','--output',str(out)])]:
             if label not in state['completed']:
                 if label == 'Excel副本':
                     write_board_copies(out, state, cmd, env)

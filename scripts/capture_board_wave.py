@@ -7,6 +7,7 @@ from datetime import datetime,timezone,timedelta
 from playwright.sync_api import sync_playwright
 from market_rates.common import load,save,digest
 from market_rates.pipeline import evidence_index
+from market_rates.public_browser import PublicPageRecovery
 
 # Only sections explicitly identified as fixed-deposit board rates are enrolled.
 # Separate audiences and rollover restrictions remain in the source contract.
@@ -42,8 +43,9 @@ def shot(page,locator,path):
 def capture(discovery,out,modern_sources=False,ocbc_modern=False,icbc_hlf_modern=False,*,banks=None):
     discovery=Path(discovery);out=Path(out);ev=out/'evidence';ev.mkdir(parents=True,exist_ok=False)
     sections=[];pages=[];tasks=[];errors=[];now=datetime.now(timezone.utc).isoformat()
-    with sync_playwright() as pw:
-        b=pw.chromium.launch(headless=True,args=['--disable-http2']);ctx=b.new_context(viewport={'width':1440,'height':1700},device_scale_factor=1.5,locale='en-SG')
+    browser_context = dict(viewport={'width': 1440, 'height': 1700}, device_scale_factor=1.5, locale='en-SG')
+    with sync_playwright() as pw, PublicPageRecovery(pw) as recovery:
+        b=pw.chromium.launch(headless=True,args=['--disable-http2']);ctx=b.new_context(**browser_context)
         try:
             enrolled=[s for s in SECTIONS if not modern_sources or s[4] not in ['maybank-sgd-board','scb-fx-board']]
             if ocbc_modern:enrolled=[s for s in enrolled if s[1]!='OCBC']
@@ -53,7 +55,11 @@ def capture(discovery,out,modern_sources=False,ocbc_modern=False,icbc_hlf_modern
                 src=load(discovery_folder(discovery,key)/'source.json');p=ctx.new_page();bank=src['bank']
                 try:
                     resp=p.goto(src['url'],wait_until='domcontentloaded',timeout=PAGE_LOAD_TIMEOUT_MS)
+                    p,resp=recovery.recover(p,resp,bank,src['url'],browser_context)
                     if not resp or resp.status!=200:raise ValueError('Bank source unavailable')
+                    if bank=='DBS':
+                        from scripts.probe_board_all import DYNAMIC_BOARD_TABLE
+                        p.wait_for_function(DYNAMIC_BOARD_TABLE,timeout=CONTENT_TIMEOUT_MS)
                     p.wait_for_timeout(PAGE_SETTLE_MS);(ev/(key+'.html')).write_text(p.content(),encoding='utf8')
                     terms=[]
                     for i,txt in enumerate(TERMS.get(bank,[])):

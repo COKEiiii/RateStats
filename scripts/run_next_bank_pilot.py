@@ -8,10 +8,11 @@ import re
 from urllib.parse import urlsplit
 from market_rates.common import load,save,digest
 from market_rates.failure_summary import bank_step
-from market_rates.capture import capture_sources,allowed
+from market_rates.capture import capture_sources, allowed
 from market_rates.link_registry import bank_link
 from market_rates.model_adapter import preflight,extract
 from market_rates.pipeline import check_evidence,evidence_index,evaluate
+from market_rates.public_browser import PublicPageRecovery
 from market_rates.store import Store
 
 BANKS={'OCBC':('ocbc-sgd-promo','SGD Time Deposit Promotion','#section-rates'),
@@ -22,24 +23,32 @@ def configuration(links,out):
     from playwright.sync_api import sync_playwright
     cfg=load('config/project.local.json');cfg['models'].update(num_ctx=32768,num_predict=8192)
     cfg.update(extraction_profile='multi-bank-literal-v1',transcribe_rate_units=True,expected_banks=list(BANKS),products=[],sources=[],pdf_rate_products=['hlb-sgd-promo'],pdf_rate_pages={'hlb-sgd-promo':[1]},pilot=dict(no_publication=True,scope='OCBC, HLB, SBI SGD promotions and linked campaign terms'))
+    cfg['browser_recovery_banks'] = ['HLB']
     out=Path(out);out.mkdir(parents=True)
-    with sync_playwright() as pw:
-        browser=pw.chromium.launch(headless=True)
+    browser_context = dict(viewport={'width': 1440, 'height': 1100}, locale='en-SG')
+    with sync_playwright() as pw, PublicPageRecovery(pw) as recovery:
+        browser = pw.chromium.launch(headless=True)
         try:
             for bank,(pid,name,selector) in BANKS.items():
                 with bank_step(bank,'采集',business='新元定存促销'):
                     origin=bank_link(links,bank,'SGD','promo');cfg.setdefault('link_origins',[]).append(origin)
                     url=origin['url'];domain=urlsplit(url).hostname
                     cfg['products'].append(dict(id=pid,bank=bank,name=name,personal_status='unknown',expected=True))
-                    page=browser.new_page(viewport={'width':1440,'height':1100},locale='en-SG')
+                    page=browser.new_page(**browser_context)
                     try:
                         def guard(route):
                             if route.request.is_navigation_request() and not allowed(route.request.url,[domain]):route.abort()
                             else:route.continue_()
                         page.route('**/*',guard)
                         response=page.goto(url,wait_until='domcontentloaded',timeout=PAGE_LOAD_TIMEOUT_MS)
+                        if bank in cfg['browser_recovery_banks']:
+                            page,response=recovery.recover(page,response,bank,url,browser_context)
+                        if not response or response.status >= 400:
+                            status = f'HTTP {response.status}' if response else 'no response'
+                            raise ValueError(f'Official page unavailable: {url} ({status})')
                         page.wait_for_timeout(PAGE_SETTLE_MS)
-                        if not response or response.status>=400:raise ValueError('Official page unavailable: '+url)
+                        if not allowed(page.url, [domain]):
+                            raise ValueError('Campaign page left the registered official domain')
                         refs=page.locator('a[href]').evaluate_all('els=>els.map(e=>({text:e.innerText,url:e.href}))')
                         save(out/(bank+'.json'),dict(url=url,links=refs,captured_at=datetime.now(timezone.utc).isoformat()))
                     finally:page.close()

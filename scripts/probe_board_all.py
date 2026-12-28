@@ -5,36 +5,97 @@ import argparse,asyncio,hashlib,re
 from pathlib import Path
 from datetime import datetime,timezone
 from urllib.parse import urlsplit
-from playwright.async_api import async_playwright
-from market_rates.common import save
+from playwright.async_api import Error as BrowserError, async_playwright
+from market_rates.background_chromium import launch_background_chromium_async
+from market_rates.common import load,save
 from market_rates.link_registry import entries,official_url
 from market_rates.workbook_policy import bank_in_scope
+from market_rates.public_browser import ACCESS_STATUS, DESKTOP_BROWSERS, access_restricted
 from scripts.capture_board_batch import GRID
 from scripts.capture_board_wave import PHYSICAL
 
+DYNAMIC_BOARD_TABLE = """() => [...document.querySelectorAll('table')].some(t =>
+    t.getBoundingClientRect().width > 0 && [...t.querySelectorAll('td')].some(c =>
+    /^\\s*\\d+\\.\\d+%?\\s*$/.test(c.innerText)))"""
+
+
 async def wait_for_dynamic_board(page,bank):
     if bank in ['DBS','POSB','OCBC']:
-        # DOM ready / HTTP 200 can still be a loading placeholder or an invalid
-        # route. Wait for a visible table containing actual numeric rate cells.
-        await page.wait_for_function("""() => [...document.querySelectorAll('table')].some(t =>
-            t.getBoundingClientRect().width > 0 && [...t.querySelectorAll('td')].some(c =>
-            /^\\s*\\d+\\.\\d+%?\\s*$/.test(c.innerText)))""",timeout=CONTENT_TIMEOUT_MS)
+        await page.wait_for_function(DYNAMIC_BOARD_TABLE,timeout=CONTENT_TIMEOUT_MS)
 
-async def probe(out,banks=None,rate_type='board'):
-    out=Path(out);out.mkdir(parents=True,exist_ok=False)
-    records=[r for r in entries(str(bank_links())) if r['rate_type']==rate_type and bank_in_scope(r['bank'])]
-    if banks:records=[r for r in records if r['bank'] in banks]
-    save(out/'link-snapshot.json',records);sources={}
+
+async def probe(out,banks=None,rate_type='board',*,retry_restricted=False):
+    out=Path(out)
+    if retry_restricted:
+        results={item['url']:item for item in load(out/'status.json')}
+        records=[r for item in results.values()
+                 if item['status']=='unavailable' and item.get('error') == f"HTTP {ACCESS_STATUS.get(item['bank'])}"
+                 and item['bank'] in ACCESS_STATUS for r in item['registry']]
+    else:
+        out.mkdir(parents=True,exist_ok=False)
+        records=[r for r in entries(str(bank_links())) if r['rate_type']==rate_type and bank_in_scope(r['bank'])]
+        if banks:records=[r for r in records if r['bank'] in banks]
+        save(out/'link-snapshot.json',records)
+        results={}
+    sources={}
     for r in records:
         if r['url']:sources.setdefault(official_url(r['url'],r['bank']),[]).append(r)
-    results=[]
+    if not sources:
+        return
     async with async_playwright() as pw:
         browser=await pw.chromium.launch(headless=True,args=['--disable-http2']);sem=asyncio.Semaphore(3)
+        fallback_browsers={}
+        launch_lock=asyncio.Lock()
+        browser_context=dict(viewport={'width':1440,'height':1600},locale='en-SG',device_scale_factor=1.5)
+
+        async def recover(page, response, url, bank):
+            status = response.status if response else None
+            if not access_restricted(bank,status):
+                return page,response
+            for label,launch in DESKTOP_BROWSERS:
+                candidate=None
+                recovered=False
+                try:
+                    async with launch_lock:
+                        if label not in fallback_browsers:
+                            fallback_browsers[label]=await launch_background_chromium_async(pw.chromium,launch)
+                    candidate=await fallback_browsers[label].new_page(**browser_context)
+                    print(f'{bank} 官方挂牌网页访问受限，尝试{label}：{url}',flush=True)
+                    async def guard(route):
+                        if route.request.is_navigation_request():
+                            try:
+                                official_url(route.request.url,bank)
+                            except ValueError:
+                                await route.abort()
+                                return
+                        await route.continue_()
+                    await candidate.route('**/*',guard)
+                    alternate=await candidate.goto(url,wait_until='domcontentloaded',timeout=PAGE_LOAD_TIMEOUT_MS)
+                    status=alternate.status if alternate else None
+                    if status==200:
+                        official_url(candidate.url,bank)
+                        await page.close()
+                        recovered=True
+                        return candidate,alternate
+                    if status is not None and not access_restricted(bank,status):
+                        break
+                except (BrowserError,OSError,ValueError) as exc:
+                    print(f'{bank} {label}访问失败：{str(exc).splitlines()[0]}',flush=True)
+                finally:
+                    if candidate is not None and not recovered:
+                        await candidate.close()
+            return page,response
+
         async def one(url,rs):
             async with sem:
-                key=rs[0]['source_id'];folder=out/key;folder.mkdir()
-                p=await browser.new_page(viewport={'width':1440,'height':1600},locale='en-SG',device_scale_factor=1.5)
+                key=rs[0]['source_id']
+                if retry_restricted:
+                    key += '-retry-'+datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+                folder=out/key;folder.mkdir()
+                p=await browser.new_page(**browser_context)
                 item=dict(id=key,bank=rs[0]['bank'],url=url,registry=rs,captured_at=datetime.now(timezone.utc).isoformat())
+                if retry_restricted:
+                    item['previous_source_id']=results[url]['id']
                 try:
                     if urlsplit(url).path.lower().endswith('.pdf'):
                         resp=await p.request.get(url,timeout=PAGE_LOAD_TIMEOUT_MS)
@@ -47,6 +108,8 @@ async def probe(out,banks=None,rate_type='board'):
                         item.update(kind='pdf',text='\n'.join(texts),pages=len(doc),tables=[])
                     else:
                         resp=await p.goto(url,wait_until='domcontentloaded',timeout=PAGE_LOAD_TIMEOUT_MS)
+                        if rate_type=='board':
+                            p,resp=await recover(p,resp,url,item['bank'])
                         if not resp or resp.status>=400:raise ValueError('HTTP '+str(resp.status if resp else None))
                         if item['bank']=='BEA' and rate_type=='board':
                             # The legacy URL redirects to a JavaScript form; DOM ready
@@ -78,11 +141,18 @@ async def probe(out,banks=None,rate_type='board'):
                 finally:
                     if item.get('text'):(folder/'source.txt').write_text(item['text'],encoding='utf8')
                     item['hashes']={f.name:hashlib.sha256(f.read_bytes()).hexdigest() for f in folder.iterdir() if f.is_file()}
-                    save(folder/'source.json',item);results.append(item)
-                    save(out/'status.json',[{k:v for k,v in x.items() if k not in ['text','tables','links','hashes']} for x in results])
+                    save(folder/'source.json',item)
+                    if not retry_restricted or item['status']=='captured':
+                        results[url]=item
+                        save(out/'status.json',[{k:v for k,v in x.items() if k not in ['text','tables','links','hashes']} for x in results.values()])
                     print(key,item['status'],len(item.get('tables',[])),item.get('error','')[:80],flush=True);await p.close()
         try:await asyncio.gather(*(one(u,rs) for u,rs in sources.items()))
-        finally:await browser.close()
+        finally:
+            for fallback in fallback_browsers.values():
+                await fallback.close()
+            await browser.close()
 
 if __name__=='__main__':
-    a=argparse.ArgumentParser();a.add_argument('--out',required=True);a.add_argument('--banks');a.add_argument('--rate-type',choices=['board','promo'],default='board');x=a.parse_args();asyncio.run(probe(x.out,x.banks.split(',') if x.banks else None,x.rate_type))
+    a=argparse.ArgumentParser();a.add_argument('--out',required=True);a.add_argument('--banks');a.add_argument('--rate-type',choices=['board','promo'],default='board')
+    a.add_argument('--retry-restricted',action='store_true')
+    x=a.parse_args();asyncio.run(probe(x.out,x.banks.split(',') if x.banks else None,x.rate_type,retry_restricted=x.retry_restricted))

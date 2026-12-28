@@ -4,6 +4,7 @@ from market_rates.failure_summary import record_failure
 import argparse,re,hashlib,shutil
 from pathlib import Path
 from datetime import datetime,timezone
+from urllib.parse import urlsplit
 import pymupdf
 from market_rates.evidence_capture import pdf_overview
 from playwright.sync_api import sync_playwright
@@ -11,7 +12,30 @@ from market_rates.board_capture import BoardCapture
 from market_rates.browser_wait import CONTENT_TIMEOUT_MS,PAGE_SETTLE_MS,PAGE_LOAD_TIMEOUT_MS
 from market_rates.common import load,save,digest
 from market_rates.link_registry import rate_url
+from market_rates.public_browser import PublicPageRecovery, PublicPageUnavailable
 from scripts.capture_board_wave import PHYSICAL
+
+
+def promotion_terms_pdf(page, url, bank):
+    response = page.context.request.get(url, timeout=PAGE_LOAD_TIMEOUT_MS)
+    if response.ok:
+        return response.body()
+    if bank != 'CIMB' or response.status != 403 or urlsplit(url)[:2] != urlsplit(page.url)[:2]:
+        raise ValueError('Terms HTTP '+str(response.status))
+
+    # The linked public PDF loads in CIMB's product tab using its browser session.
+    result = page.evaluate('''async ({url, timeout}) => {
+        const response = await fetch(url, {redirect: 'error', signal: AbortSignal.timeout(timeout)});
+        return {status: response.status, body: response.ok ?
+            Array.from(new Uint8Array(await response.arrayBuffer())) : null};
+    }''', dict(url=url, timeout=PAGE_LOAD_TIMEOUT_MS))
+    if result['status'] != 200:
+        raise ValueError('Terms HTTP '+str(result['status']))
+    body = bytes(result['body'])
+    if not body.startswith(b'%PDF-'):
+        raise ValueError('CIMB terms link did not return a PDF')
+    return body
+
 
 def capture(out,banks):
     out=Path(out);out.mkdir(parents=True,exist_ok=True)
@@ -22,24 +46,24 @@ def capture(out,banks):
         if (out/bank).exists():
             (out/bank).rename(out/(bank+'-failed-'+datetime.now().strftime('%H%M%S%f')))
         batch=BoardCapture(out/bank);batch.prefix=out.name+'-'+bank+'-'
-        with sync_playwright() as pw:
-            b=pw.chromium.launch(headless=True,args=['--disable-http2']);ctx=b.new_context(viewport={'width':1700,'height':1900},device_scale_factor=2,locale='en-SG');ctx.set_default_timeout(CONTENT_TIMEOUT_MS)
+        browser_context = dict(viewport={'width': 1700, 'height': 1900}, device_scale_factor=2, locale='en-SG')
+        with sync_playwright() as pw, PublicPageRecovery(pw) as recovery:
+            b=pw.chromium.launch(headless=True,args=['--disable-http2']);ctx=b.new_context(**browser_context);ctx.set_default_timeout(CONTENT_TIMEOUT_MS)
             try:
                 def open_page(key,url):
-                    p,page=batch.open(ctx,bank,key,url);page['rate_type']='promo';return p,page
+                    p,page=batch.open(ctx,bank,key,url,recovery=recovery,context_options=browser_context)
+                    page['rate_type']='promo'
+                    return p,page
                 def txt(key,pattern):return batch.text(p,page,key,p.get_by_text(re.compile(pattern)).filter(visible=True).last)
                 def section(key,rows,ids,extra=None,**kw):
                     batch.sections.append(dict(id=batch.prefix+key,bank=bank,currency=kw.pop('currency','multi'),product_id=bank.lower()+'-fx-'+key,layout='fx-promo-'+key,rows=rows,task_ids=ids,page_id=page['id'],extra_evidence=extra or [],**kw))
                 def terms(name,pattern):
-                    from urllib.parse import urlsplit
                     refs=p.locator('a[href]').evaluate_all('xs=>xs.map(x=>x.href)')
                     matches=list(dict.fromkeys(u.replace('http:','https:').split('#')[0] for u in refs if pattern in u and '.pdf' in u.lower()))
                     if len(matches)!=1:raise ValueError('Current official terms missing or ambiguous: '+name)
                     url=matches[0];host=urlsplit(p.url).hostname;target=urlsplit(url).hostname
                     if not (target==host or target.endswith('.'+host.removeprefix('www.'))):raise ValueError('Terms left the bank domain')
-                    response=ctx.request.get(url,timeout=PAGE_LOAD_TIMEOUT_MS)
-                    if not response.ok:raise ValueError('Terms HTTP '+str(response.status))
-                    fn=batch.prefix+name+'.pdf';(batch.ev/fn).write_bytes(response.body())
+                    fn=batch.prefix+name+'.pdf';(batch.ev/fn).write_bytes(promotion_terms_pdf(p,url,bank))
                     with pymupdf.open(batch.ev/fn) as pdf:r=dict(url=url,text='\n'.join(pg.get_text() for pg in pdf))
                     doc=pymupdf.open(batch.ev/fn);ids=[];ev=[]
                     pdfpage=dict(id=batch.prefix+name,bank=bank,currency='multi',rate_type='promo',url=r['url'],ok=True,complete=True,captured_at=datetime.now(timezone.utc).isoformat(),images=[],image_hashes={},text=r['text'],sha256=hashlib.sha256(r['text'].encode()).hexdigest())
@@ -141,7 +165,7 @@ def capture(out,banks):
                 elif bank=='DBS':
                     from market_rates.workbook_policy import workbook_policy
                     from market_rates.link_registry import entries,named_url
-                    from market_rates.fx_promo import dbs_promo_links,dbs_inline_promotion
+                    from market_rates.fx_promo import dbs_promo_links,dbs_inline_promotion,validate_source_absence
                     registry=[r for r in entries(bank_links()) if r['source_id']=='DBS-others-promo']
                     known=workbook_policy().get('known_no_promotion',{}).get('DBS-others-promo')
                     if known and len(registry)==1 and not registry[0]['url']:
@@ -154,7 +178,8 @@ def capture(out,banks):
                         i,e=batch.text(p,page,'public-product-heading',heading)
                         section('source-unavailable',[],[i],[e],currency='USD',status='no_current_promotion',
                                 confirmation_date=known['confirmed_on'],resolved_url=p.url,public_text=body,public_links=links)
-                        batch.finish(p,page);p.close();r=batch.save();save(out/bank/'run.json',r)
+                        validate_source_absence(batch.sections[-1])
+                        batch.finish(p,page);p.close();batch.save()
                         print('DBS checked official public entry: no current independent FX promotion',flush=True)
                         continue
                     p,page=open_page('bonus',link('DBS'))
@@ -219,7 +244,10 @@ def capture(out,banks):
                 r=batch.save();r['source_file_hashes']={f.name:hashlib.sha256(f.read_bytes()).hexdigest() for f in batch.ev.glob('*.pdf')};save(batch.out/'run.json',r);print(bank,'COMPLETE',flush=True)
             except Exception as e:
                 error_file=batch.out/'capture-error.json'
-                save(error_file,dict(bank=bank,error=str(e)))
+                failure=dict(bank=bank,error=str(e))
+                if isinstance(e,PublicPageUnavailable) and e.restricted_status is not None:
+                    failure.update(source_url=e.url,http_status=e.restricted_status)
+                save(error_file,failure)
                 record_failure(str(e) or type(e).__name__,bank=bank,step='采集',business='外币定存促销',log=error_file)
                 failures.append(bank)
                 print(bank,'FAILED',str(e)[:250],flush=True)

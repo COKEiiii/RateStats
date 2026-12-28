@@ -9,6 +9,7 @@ from market_rates.common import save,digest
 from market_rates.failure_summary import bank_step
 from market_rates.link_registry import entries
 from market_rates.pipeline import evidence_index
+from market_rates.public_browser import PublicPageRecovery
 
 def main():
     p=argparse.ArgumentParser();p.add_argument('--out',required=True);a=p.parse_args();out=Path(a.out)
@@ -19,9 +20,10 @@ def main():
         if len(found)!=1:raise ValueError('Missing or ambiguous registry source: '+bank+'/'+hint)
         return found[0]
     pages=[]
-    with sync_playwright() as pw:
+    browser_context = dict(viewport={'width': 1440, 'height': 1100}, locale='en-SG')
+    with sync_playwright() as pw, PublicPageRecovery(pw) as recovery:
         browser=pw.chromium.launch(headless=True)
-        context=browser.new_context(viewport={'width':1440,'height':1100},locale='en-SG')
+        context=browser.new_context(**browser_context)
         def open_page(url,bank,label):
             from urllib.parse import urlsplit
             page=context.new_page();domain=urlsplit(url).hostname
@@ -29,8 +31,11 @@ def main():
                 if route.request.is_navigation_request() and urlsplit(route.request.url).hostname!=domain:route.abort()
                 else:route.continue_()
             page.route('**/*',guard)
-            response=page.goto(url,wait_until='domcontentloaded',timeout=PAGE_LOAD_TIMEOUT_MS);page.wait_for_timeout(PAGE_SETTLE_MS)
-            if not response or response.status>=400:raise ValueError('Official page unavailable: '+url)
+            response=page.goto(url,wait_until='domcontentloaded',timeout=PAGE_LOAD_TIMEOUT_MS)
+            page,response=recovery.recover(page,response,bank,url,browser_context)
+            if not response or response.status>=400:
+                raise ValueError(f'Official page unavailable: {url} (HTTP {response.status if response else None})')
+            page.wait_for_timeout(PAGE_SETTLE_MS)
             text=page.locator('body').inner_text()
             if any(s in text.lower() for s in ['access denied','verify you are human','captcha']):raise ValueError('Blocked official page')
             (evidence/(label+'.html')).write_text(page.content(),encoding='utf8')

@@ -15,7 +15,7 @@ class BoardCapture:
         self._progress_at=monotonic()
         self._table_images={}
 
-    def open(self,context,bank,key,url,*,attempts=1):
+    def open(self,context,bank,key,url,*,attempts=1,recovery=None,context_options=None):
         for attempt in range(1,attempts+1):
             p=context.new_page()
             try:
@@ -30,6 +30,8 @@ class BoardCapture:
                         raise
                     reason=str(exc).splitlines()[0]
                 else:
+                    if recovery is not None:
+                        p,resp=recovery.recover(p,resp,bank,url,context_options)
                     status=resp.status if resp is not None else None
                     if status is not None and status<400:
                         p.wait_for_timeout(PAGE_SETTLE_MS)

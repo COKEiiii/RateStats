@@ -10,8 +10,11 @@ from tempfile import TemporaryDirectory
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse, urljoin, urldefrag
+from .background_chromium import MacBackgroundBrowser, launch_background_chromium
 from .common import save
 from .failure_summary import record_failure
+from .public_browser import DESKTOP_BROWSERS, PublicPageRecovery, access_restricted
+from playwright.sync_api import Error as BrowserError
 from .workbook_policy import bank_in_scope
 
 
@@ -211,6 +214,12 @@ def _pdf_response(request, url):
     return response.status, response.headers.get('location', ''), response.body() if response.status == 200 else b''
 
 
+class PdfHttpError(ValueError):
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f'PDF HTTP {status}')
+
+
 def _download_pdf(request, url, domains):
     for redirects in range(4):
         status, location, data = _pdf_response(request, url)
@@ -221,10 +230,42 @@ def _download_pdf(request, url, domains):
             raise ValueError('PDF redirect left registered domain or looped')
         url = target
     if status != 200:
-        raise ValueError(f'PDF HTTP {status}')
+        raise PdfHttpError(status)
     if not data.startswith(b'%PDF'):
         raise ValueError('附件不是PDF')
     return data, url
+
+
+def _source_pdf(context, url, domains, bank, recovery, browser_context):
+    try:
+        return _download_pdf(context.request, url, domains)
+    except PdfHttpError as primary:
+        if recovery is None or not access_restricted(bank, primary.status):
+            raise
+        last_error = primary
+
+    for label, launch in DESKTOP_BROWSERS:
+        print(f'{bank} 官方 PDF 访问受限，尝试{label}：{url}', flush=True)
+        try:
+            alternate = recovery.browser(label, launch).new_context(**browser_context)
+        except (BrowserError, OSError, ValueError) as exc:
+            last_error = exc
+            continue
+        try:
+            return _download_pdf(alternate.request, url, domains)
+        except PdfHttpError as exc:
+            if not access_restricted(bank, exc.status):
+                raise
+            last_error = exc
+        finally:
+            alternate.close()
+    raise last_error
+
+
+def launch_capture_browser(playwright, config):
+    if config.get('browser_channel') == 'chrome':
+        return launch_background_chromium(playwright.chromium, DESKTOP_BROWSERS[-1][1])
+    return playwright.chromium.launch(headless=True, args=['--disable-http2'])
 
 
 def capture_sources(config, out):
@@ -238,11 +279,8 @@ def capture_sources(config, out):
     sources = [s for s in config["sources"] if s.get("enabled") and bank_in_scope(s['bank'])]
     if not sources:
         raise ValueError("没有启用的官方来源，请先检查config/sources.json")
-    with sync_playwright() as pw:
-        if config.get('browser_channel')=='chrome':
-            browser = pw.chromium.launch(channel='chrome',headless=False,args=['--start-minimized'])
-        else:
-            browser = pw.chromium.launch(headless=True,args=['--disable-http2'])
+    with sync_playwright() as pw, PublicPageRecovery(pw) as recovery:
+        browser = launch_capture_browser(pw, config)
         try:
             for source in sources:
                 domains = source["domains"]
@@ -251,7 +289,8 @@ def capture_sources(config, out):
                 count = 0
                 scale=source.get('device_scale_factor',1)
                 if scale not in [1,2,3]:raise ValueError('Unsupported capture pixel ratio')
-                context = browser.new_context(viewport={"width": 1440, "height": 1100}, locale="en-SG",device_scale_factor=scale)
+                browser_context = dict(viewport={"width": 1440, "height": 1100}, locale="en-SG", device_scale_factor=scale)
+                context = browser.new_context(**browser_context)
                 # Navigation may not silently follow an off-domain replacement page.
                 def route_handler(route):
                     if route.request.is_navigation_request() and not allowed(route.request.url, domains):
@@ -267,13 +306,17 @@ def capture_sources(config, out):
                             continue
                         seen.add(url); count += 1
                         page_id = hashlib.sha256((source["id"] + url).encode()).hexdigest()[:20]
-                        page = context.new_page()
+                        if isinstance(browser, MacBackgroundBrowser):
+                            page = browser.new_page_in_context(context)
+                        else:
+                            page = context.new_page()
                         images=[];region_texts=[];unit_images=[]
                         try:
                             # PDF attachment uses browser request, preserving the same session.
                             if urlparse(url).path.lower().endswith(".pdf"):
                                 import pymupdf
-                                data, pdf_url = _download_pdf(context.request, url, domains)
+                                pdf_recovery = recovery if source["bank"] in config.get("browser_recovery_banks", ()) else None
+                                data, pdf_url = _source_pdf(context, url, domains, source["bank"], pdf_recovery, browser_context)
                                 (out / f"{page_id}.pdf").write_bytes(data)
                                 doc = pymupdf.open(stream=data, filetype="pdf")
                                 if len(doc) > config.get("max_pdf_pages", 30):
@@ -294,6 +337,8 @@ def capture_sources(config, out):
                                     except Exception:
                                         if attempt==2:raise
                                         page.wait_for_timeout(PAGE_SETTLE_MS)
+                                if source["bank"] in config.get("browser_recovery_banks", ()):
+                                    page,response = recovery.recover(page,response,source["bank"],url,browser_context)
                                 if not response or response.status >= 400:
                                     raise ValueError(f"页面HTTP {response.status if response else '无响应'}")
                                 if not allowed(page.url, domains):

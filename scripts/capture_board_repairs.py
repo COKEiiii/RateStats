@@ -1,5 +1,6 @@
 """Live SPA tables, linked HSBC PDFs, and bounded original-pixel table tiles."""
-from market_rates.link_registry import discovery_folder, official_url
+from market_rates.link_registry import discovery_folder
+from market_rates.public_browser import PublicPageRecovery, official_url
 from market_rates.failure_summary import bank_step, record_failure
 from market_rates.browser_wait import PAGE_LOAD_TIMEOUT_MS, CONTENT_TIMEOUT_MS, SCREENSHOT_TIMEOUT_MS, PAGE_SETTLE_MS, SCROLL_SETTLE_MS
 import argparse,hashlib,re,shutil
@@ -24,6 +25,35 @@ def effective_date(text):
     match=re.search(r'Effective from:\s*(\d{1,2}\s+[A-Za-z]+\s+\d{4})',text)
     if not match:raise ValueError('Maybank effective date missing')
     return datetime.strptime(match[1],'%d %B %Y').date().isoformat()
+
+
+def scb_fx_publication(text):
+    dates = re.findall(r'^Last updated on (\d{1,2} [A-Za-z]+ \d{4})[ \t]*$', text, re.M)
+    if len(dates) != len(SCB_HEADINGS) or len(set(dates)) != 1:
+        raise ValueError('SCB foreign-currency tables lack one consistent publication date')
+    return datetime.strptime(dates[0], '%d %B %Y').date().isoformat()
+
+
+def validate_scb_fx_snapshot(source, current, text, today):
+    previous_date = scb_fx_publication(source['text'])
+    current_date = scb_fx_publication(text)
+    if not previous_date <= current_date <= today:
+        raise ValueError(f'SCB unexpected publication date: {previous_date} -> {current_date}')
+    previous = {table['index']: table['rows'] for table in source['tables']}
+    if set(previous) != set(range(len(SCB_HEADINGS))) or len(current) != len(SCB_HEADINGS):
+        raise ValueError('SCB foreign-currency table count changed')
+    for index, (rows, heading) in enumerate(zip(current, SCB_HEADINGS)):
+        old = previous[index]
+        if (not rows or not old or not rows[0] or ' '.join(rows[0][0].split()) != heading or
+                [' '.join(cell.split()) for cell in rows[0]] != [' '.join(cell.split()) for cell in old[0]] or
+                [' '.join(row[0].split()) for row in rows[1:]] != [' '.join(row[0].split()) for row in old[1:]] or
+                any(len(row) != len(rows[0]) or any(not re.fullmatch(r'\d+(?:\.\d+)?', value)
+                                                  for value in row[1:]) for row in rows[1:])):
+            raise ValueError(f'SCB foreign-currency table layout or rate cells changed: {heading}')
+        if rows != old and current_date == previous_date:
+            raise ValueError(f'SCB rates changed without a newer publication date: {heading}')
+    return previous_date, current_date
+
 
 HSBC_CURRENCIES = r'USD|GBP|JPY|CAD|CHF|NZD|AUD|HKD|EUR|CNY'
 
@@ -189,9 +219,10 @@ def capture(discovery,out,banks=None):
         pages[-1]['images']=list(dict.fromkeys(images))
     specs=[('BEA-others-board','BEA','FX',[0,1]),('BEA-SGD-board','BEA','SGD',[0]),('Maybank-others-board','Maybank','SGD',[3]),('SCB-others-board','SCB','FX',list(range(8))),('CIMB-others-board','CIMB','FX',list(range(7)))]
     if banks:specs=[s for s in specs if s[1] in banks]
-    with sync_playwright() as pw:
+    browser_context = dict(viewport={'width': 1440, 'height': 1600}, device_scale_factor=2, locale='en-SG')
+    with sync_playwright() as pw, PublicPageRecovery(pw) as recovery:
         browser=pw.chromium.launch(headless=True,args=['--disable-http2'])
-        ctx=browser.new_context(viewport={'width':1440,'height':1600},device_scale_factor=2,locale='en-SG')
+        ctx=browser.new_context(**browser_context)
         try:
             for key,bank,cur,indices in specs:
                 src=load(discovery_folder(discovery,key)/'source.json');p=None;pid=prefix+key
@@ -200,7 +231,9 @@ def capture(discovery,out,banks=None):
                         p=open_bea_board(ctx,src['url'])
                     else:
                         p=ctx.new_page()
-                        response=p.goto(src.get('final_url',src['url']),wait_until='domcontentloaded',timeout=PAGE_LOAD_TIMEOUT_MS)
+                        url=src.get('final_url',src['url'])
+                        response=p.goto(url,wait_until='domcontentloaded',timeout=PAGE_LOAD_TIMEOUT_MS)
+                        p,response=recovery.recover(p,response,bank,url,browser_context)
                         if not response or response.status!=200:raise ValueError('Source unavailable '+key)
                         p.locator('table').first.wait_for(state='visible',timeout=CONTENT_TIMEOUT_MS)
                     p.wait_for_timeout(PAGE_SETTLE_MS)
@@ -210,10 +243,19 @@ def capture(discovery,out,banks=None):
                         # Hide only this observed UI widget; never rate content.
                         p.add_style_tag(content='#onetrust-consent-sdk { display:none !important; }')
                     text=p.locator('body').inner_text();images=[]
+                    if bank=='SCB':
+                        if official_url(p.url, bank) != src['url']:
+                            raise ValueError('SCB foreign-currency source URL changed')
+                        scb_tables=p.locator('table')
+                        scb_rows=scb_tables.evaluate_all(f'tables => tables.map({PHYSICAL})')
+                        discovered_date,publication_date=validate_scb_fx_snapshot(src,scb_rows,text,today)
+                        if publication_date != discovered_date:
+                            print(f'SCB 外币挂牌公告已更新：{discovered_date} → {publication_date}',flush=True)
                     (ev/(pid+'.html')).write_text(p.content(),encoding='utf8');(ev/(pid+'.txt')).write_text(text,encoding='utf8')
                     for index in indices:
                         table=p.locator('table').nth(index);table.scroll_into_view_if_needed();p.wait_for_timeout(PAGE_SETTLE_MS)
-                        rows=table.evaluate(PHYSICAL);original=next(t['rows'] for t in src['tables'] if t['index']==index)
+                        rows=table.evaluate(PHYSICAL)
+                        original=scb_rows[index] if bank=='SCB' else next(t['rows'] for t in src['tables'] if t['index']==index)
                         if rows!=original:raise ValueError('Source changed since discovery: '+key)
                         name=('maybank-sgd-board' if bank=='Maybank' else 'bea-'+('sgd' if cur=='SGD' else 'fx-'+('board' if index==0 else 'tier')) if bank=='BEA' else bank.lower()+'-fx-'+str(index))
                         kept=[];ids=[];batch=[];batch_rows=[]
@@ -253,11 +295,17 @@ def capture(discovery,out,banks=None):
                             label=metadata('currency',heading)
                             if label!=CIMB_HEADINGS[index]:raise ValueError('CIMB currency order changed; review source mapping')
                             section['amount_mode']='quoted_point'
-                        if bank=='SCB' and re.sub(r'\s+',' ',rows[0][0])!=SCB_HEADINGS[index]:raise ValueError('SCB currency order changed; review source mapping')
+                        if bank=='SCB' and kept!=rows:raise ValueError('SCB table changed during evidence capture: '+name)
                         confirmation=source_confirmation(bank,cur,p.url)
                         if confirmation:section.update(rate_basis=confirmation['rate_basis'],unit_confirmation=confirmation)
                         sections.append(section)
-                    page_record(pid,bank,p.url,text,images);print(bank,'HTML tables captured',flush=True)
+                    if bank=='SCB' and (scb_tables.evaluate_all(f'tables => tables.map({PHYSICAL})')!=scb_rows or
+                                       scb_fx_publication(p.locator('body').inner_text())!=publication_date):
+                        raise ValueError('SCB publication changed during evidence capture')
+                    page_record(pid,bank,p.url,text,images)
+                    if bank=='SCB':
+                        pages[-1].update(source_date=publication_date,discovery_source_date=discovered_date)
+                    print(bank,'HTML tables captured',flush=True)
                 except Exception as exc:
                     record_failure(str(exc) or type(exc).__name__,bank=bank,step='采集',
                                    business='外币定存挂牌' if cur=='FX' else cur+'定存挂牌')

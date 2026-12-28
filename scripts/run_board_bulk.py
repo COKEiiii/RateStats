@@ -58,13 +58,19 @@ def main():
         state['completed'].append(name);save(manifest,state)
     try:
         step('来源清单','scripts.probe_board_all','--out',paths['discovery'])
+        if 'HLB/SBI采集' not in state['completed']:
+            archive_interrupted_capture(paths['pilot'],folder,'pilot')
         step('HLB/SBI采集','scripts.capture_board_pilot','--out',paths['pilot'])
         step('HLB/SBI核验','scripts.extract_board_pilot','--run',paths['pilot'])
+        if 'BOC/HLB采集' not in state['completed']:
+            archive_interrupted_capture(paths['expansion'],folder,'expansion')
         step('BOC/HLB采集','scripts.capture_board_batch','--out',paths['expansion'])
         step('BOC/HLB核验','scripts.extract_board_batch','--run',paths['expansion'])
         if '基础合并' not in state['completed']:merge(paths['pilot'],paths['expansion'],paths['legacy']);state['completed'].append('基础合并');save(manifest,state)
         modern='repairs' in paths # Resuming an older manifest keeps its original stages.
         flags=['--modern-sources'] if modern else []
+        if args.resume and '新增银行采集' not in state['completed']:
+            step('恢复受限来源清单','scripts.probe_board_all','--out',paths['discovery'],'--retry-restricted')
         step('新增银行采集','scripts.capture_board_wave','--discovery',paths['discovery'],'--out',paths['wave'],*flags,*(['--ocbc-modern'] if 'ocbc' in paths else []),*(['--icbc-hlf-modern'] if 'icbc-hlf' in paths else []))
         step('附件弹窗采集','scripts.capture_board_additions','--discovery',paths['discovery'],'--out',paths['extra'],*flags,*(['--icbc-hlf-modern'] if 'icbc-hlf' in paths else []))
         if modern:

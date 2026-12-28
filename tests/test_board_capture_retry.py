@@ -6,8 +6,58 @@ from unittest.mock import Mock, patch
 from playwright.sync_api import TimeoutError as BrowserTimeout
 
 from market_rates.board_capture import BoardCapture
+from market_rates.public_browser import PublicPageRecovery
 from scripts.capture_board_repairs import open_bea_board
 from scripts.run_board_bulk import archive_interrupted_capture, archive_interrupted_icbc_hlf
+
+
+class PublicPageRecoveryTests(TestCase):
+    url = 'https://www.hlbank.com.sg/en/personal-banking/help-support/fixed-deposit-rate.html'
+
+    def setUp(self):
+        background = patch('market_rates.background_chromium.sys.platform', 'linux')
+        background.start()
+        self.addCleanup(background.stop)
+
+    def test_primary_success_and_missing_page_do_not_launch_a_second_browser(self):
+        playwright = Mock()
+        primary = Mock()
+        with PublicPageRecovery(playwright) as recovery:
+            for status in (200, 404):
+                response = Mock(status=status)
+                self.assertEqual(recovery.recover(primary, response, 'HLB', self.url, {}), (primary, response))
+        playwright.chromium.launch.assert_not_called()
+        primary.close.assert_not_called()
+
+    def test_bundled_desktop_success_keeps_installed_chrome_unused(self):
+        playwright = Mock()
+        primary = Mock()
+        page = playwright.chromium.launch.return_value.new_page.return_value
+        page.url = self.url
+        page.goto.return_value.status = 200
+        with PublicPageRecovery(playwright) as recovery:
+            recovered, response = recovery.recover(primary, Mock(status=567), 'HLB', self.url, {})
+        self.assertIs(recovered, page)
+        self.assertEqual(response.status, 200)
+        playwright.chromium.launch.assert_called_once_with(headless=False, args=['--start-minimized'])
+        primary.close.assert_called_once()
+
+    def test_installed_chrome_is_used_only_after_bundled_desktop_is_refused(self):
+        playwright = Mock()
+        primary = Mock()
+        chromium, chrome = Mock(), Mock()
+        playwright.chromium.launch.side_effect = (chromium, chrome)
+        refused = chromium.new_page.return_value
+        refused.goto.return_value.status = 567
+        recovered = chrome.new_page.return_value
+        recovered.url = self.url
+        recovered.goto.return_value.status = 200
+        with PublicPageRecovery(playwright) as recovery:
+            page, _ = recovery.recover(primary, Mock(status=567), 'HLB', self.url, {})
+        self.assertIs(page, recovered)
+        self.assertEqual([call.kwargs.get('channel') for call in playwright.chromium.launch.call_args_list], [None, 'chrome'])
+        refused.close.assert_called_once()
+        primary.close.assert_called_once()
 
 
 class BoardCaptureRetryTests(TestCase):

@@ -8,6 +8,7 @@ from market_rates.board_wave import normalize_section,tenor_values
 from scripts.verify_board_wave import canonical_transcription
 from market_rates.rules import active,main_offer
 from scripts.capture_board_repairs import effective_date,source_confirmation
+from scripts.capture_board_repairs import SCB_HEADINGS, validate_scb_fx_snapshot
 
 class BoardRepairTests(unittest.TestCase):
     def base(self,**kwargs):
@@ -47,6 +48,30 @@ class BoardRepairTests(unittest.TestCase):
         self.assertEqual(expected,canonical_transcription([['25,000 TO 49,999','2.4870']],t))
         self.assertNotEqual(expected,canonical_transcription([['25,000 TO 49,999','2.4879']],t))
         self.assertNotEqual(expected,canonical_transcription([['25,100 TO 49,999','2.4870']],t))
+
+    def test_scb_can_capture_a_newer_complete_publication(self):
+        from copy import deepcopy
+
+        original = [[[heading, '1 MTH'], ['5,000 TO 24,999', '2.00']] for heading in SCB_HEADINGS]
+        source = dict(text='Last updated on 22 December 2026\n' * 8,
+                      tables=[dict(index=i, rows=rows) for i, rows in enumerate(original)])
+        current = deepcopy(original)
+        current[0][1][1] = '2.25'
+        published = 'Last updated on 23 December 2026\n' * 8
+        today = '2026-12-23'
+        self.assertEqual(validate_scb_fx_snapshot(source, current, published, today), ('2026-12-22', today))
+        for text, message in [
+            (source['text'], 'without a newer publication date'),
+            (published.replace('23', '22', 1), 'consistent publication date'),
+            (published.replace('23', '24'), 'unexpected publication date'),
+            (published.replace('23', '21'), 'unexpected publication date'),
+        ]:
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                validate_scb_fx_snapshot(source, current, text, today)
+        for row in [['5,100 TO 24,999', '2.25'], ['5,000 TO 24,999', '?']]:
+            current[0][1] = row
+            with self.subTest(row=row), self.assertRaisesRegex(ValueError, 'table layout or rate cells changed'):
+                validate_scb_fx_snapshot(source, current, published, today)
 
     def test_unit_confirmation_is_limited_to_confirmed_sources(self):
         self.assertEqual(source_confirmation('SCB','FX','https://www.sc.com/sg/help/faqs/foreign-currency-interest-rates/')['rate_basis'],'annual_nominal')

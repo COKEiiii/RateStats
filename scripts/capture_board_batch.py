@@ -10,6 +10,7 @@ from market_rates.failure_summary import bank_step
 from market_rates.link_registry import entries
 from market_rates.pipeline import evidence_index
 from market_rates.workbook_policy import currency_in_scope
+from market_rates.public_browser import PublicPageRecovery
 
 GRID='''t=>{const g=[];[...t.rows].forEach((r,i)=>{g[i]??=[];let j=0;[...r.cells].forEach(c=>{while(g[i][j]!==undefined)j++;for(let x=0;x<c.rowSpan;x++){g[i+x]??=[];for(let y=0;y<c.colSpan;y++)g[i+x][j+y]=c.innerText.trim()}j+=c.colSpan})});return g}'''
 
@@ -21,8 +22,9 @@ def capture(out):
         rows=[r for r in sources if r['bank']==bank and r['currency_hint']==hint and r['rate_type']=='board' and r['url']]
         if len(rows)!=1:raise ValueError('Source ambiguity')
         return rows[0]['url']
-    with sync_playwright() as pw:
-        b=pw.chromium.launch(headless=True);ctx=b.new_context(viewport={'width':1440,'height':1800},locale='en-SG',device_scale_factor=1.5)
+    browser_context = dict(viewport={'width': 1440, 'height': 1800}, locale='en-SG', device_scale_factor=1.5)
+    with sync_playwright() as pw, PublicPageRecovery(pw) as recovery:
+        b=pw.chromium.launch(headless=True);ctx=b.new_context(**browser_context)
         def open_page(u,label):
             from urllib.parse import urlsplit
             host=urlsplit(u).hostname
@@ -32,8 +34,12 @@ def capture(out):
             # resource keeps DOMContentLoaded pending. Wait for the response,
             # then let the existing bounded settle and selector checks verify
             # that the required content is ready.
-            response=p.goto(u,wait_until='commit',timeout=PAGE_LOAD_TIMEOUT_MS);p.wait_for_timeout(PAGE_SETTLE_MS)
-            if not response or response.status!=200:raise ValueError('Source unavailable')
+            response=p.goto(u,wait_until='commit',timeout=PAGE_LOAD_TIMEOUT_MS)
+            if host == 'www.hlbank.com.sg':
+                p,response=recovery.recover(p,response,'HLB',u,browser_context,wait_until='commit')
+            if not response or response.status!=200:
+                raise ValueError(f'Source unavailable: {u} (HTTP {response.status if response else None})')
+            p.wait_for_timeout(PAGE_SETTLE_MS)
             (ev/(label+'.html')).write_text(p.content(),encoding='utf8');return p
         def record(p,bank,cur,label,text,images,grid=None):
             (ev/(label+'.txt')).write_text(text,encoding='utf8')

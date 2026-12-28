@@ -1,14 +1,28 @@
 from tests.fixtures import historical
 import unittest,copy
+from unittest.mock import Mock
 from pathlib import Path
 from decimal import Decimal
 from market_rates.common import load
 from market_rates.fx_promo import normalize_fx,promotion_dates
 from market_rates.rules import main_offer
+from scripts.capture_fx_promo import promotion_terms_pdf
 from scripts.verify_board_wave import canonical_transcription
 
 ROOT=Path(__file__).resolve().parents[1]
 class FxPromotionTests(unittest.TestCase):
+    def test_cimb_terms_403_uses_the_public_product_tabs_same_origin(self):
+        page = Mock(url='https://www.cimb.com.sg/product.html')
+        page.context.request.get.return_value = Mock(ok=False, status=403)
+        pdf = b'%PDF-1.7\n'
+        page.evaluate.return_value = {'status': 200, 'body': list(pdf)}
+        self.assertEqual(promotion_terms_pdf(page, 'https://www.cimb.com.sg/terms.pdf', 'CIMB'), pdf)
+        page.evaluate.assert_called_once()
+        page.evaluate.reset_mock()
+        with self.assertRaisesRegex(ValueError, 'Terms HTTP 403'):
+            promotion_terms_pdf(page, 'https://www.cimbpreferred.com.sg/terms.pdf', 'CIMB')
+        page.evaluate.assert_not_called()
+
     def test_invalid_dbs_source_is_not_a_zero_or_board_promotion(self):
         s=dict(bank='DBS',currency='USD',layout='fx-promo-source-unavailable',status='source_unavailable',rows=[],task_ids=['verified-marker'],page_id='dbs-invalid',requested_url='https://www.dbs.com.sg/personal/promotion/usdfd-a',resolved_url='https://www.dbs.com.sg/personal/default.page',extra_evidence=[dict(quote='Page you are trying to access is invalid')])
         self.assertEqual(normalize_fx(s),[])

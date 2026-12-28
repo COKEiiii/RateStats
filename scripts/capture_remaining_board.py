@@ -7,6 +7,7 @@ import pymupdf
 from market_rates.evidence_capture import pdf_overview
 from playwright.sync_api import sync_playwright
 from market_rates.board_capture import BoardCapture
+from market_rates.public_browser import PublicPageRecovery
 from market_rates.browser_wait import PAGE_LOAD_TIMEOUT_MS,CONTENT_TIMEOUT_MS,PAGE_SETTLE_MS
 from market_rates.common import load,save
 from market_rates.failure_summary import record_failure
@@ -45,11 +46,13 @@ def capture(root,banks):
         batch=BoardCapture(root/bank);batch.prefix=root.name+'-'+bank+'-'
         def section(key,cur,rows,ids,page,layout,**extra):
             batch.sections.append(dict(id=batch.prefix+key,bank=bank,currency=cur,rows=rows,task_ids=ids,page_id=page['id'],layout=layout,product_id=bank.lower()+'-'+cur.lower()+'-board',**extra))
-        with sync_playwright() as pw:
-            browser=pw.chromium.launch(headless=True,args=['--disable-http2']);ctx=browser.new_context(viewport={'width':1700,'height':1700},device_scale_factor=2,locale='en-SG');ctx.set_default_timeout(CONTENT_TIMEOUT_MS)
+        browser_context = dict(viewport={'width': 1700, 'height': 1700}, device_scale_factor=2, locale='en-SG')
+        with sync_playwright() as pw, PublicPageRecovery(pw) as recovery:
+            browser=pw.chromium.launch(headless=True,args=['--disable-http2']);ctx=browser.new_context(**browser_context);ctx.set_default_timeout(CONTENT_TIMEOUT_MS)
             try:
                 if bank=='DBS':
-                    p,page=batch.open(ctx,bank,'fx',rate_url('DBS','others','board'))
+                    p,page=batch.open(ctx,bank,'fx',rate_url('DBS','others','board'),
+                                      recovery=recovery,context_options=browser_context)
                     p.wait_for_function("()=>[...document.querySelectorAll('table')].some(t=>t.innerText.includes('Amt(USD)')&&t.rows.length>2)",timeout=CONTENT_TIMEOUT_MS)
                     termids=[];evidence=[]
                     for name,pattern in [('minimum',r'^For Foreign Currency FD, the minimum amount'),('short-tenors',r'^Weekly tenors are available')]:
@@ -102,7 +105,9 @@ def capture(root,banks):
                         batch.sections[-1]['product_id']='cimb-'+key+'-board'
                     batch.finish(p,page);p.close()
                 elif bank=='HLB':
-                    p,page=batch.open(ctx,bank,'hkd',rate_url('HLB','SGD','board'));p.locator('.fd-dropdown select').select_option('HKD');p.wait_for_timeout(PAGE_SETTLE_MS)
+                    p,page=batch.open(ctx,bank,'hkd',rate_url('HLB','SGD','board'),
+                                      recovery=recovery,context_options=browser_context)
+                    p.locator('.fd-dropdown select').select_option('HKD');p.wait_for_timeout(PAGE_SETTLE_MS)
                     table=p.locator('table[data-for-currency="HKD"]');rows,ids=batch.table(p,page,'hkd',table)
                     loc=p.get_by_text(re.compile(r'^Effective Date:')).filter(visible=True).last
                     tid,ev=batch.text(p,page,'effective-date',loc);date=datetime.strptime(re.search(r'\d{1,2}-[A-Za-z]{3}-\d{4}',ev['quote'])[0],'%d-%b-%Y').date().isoformat()

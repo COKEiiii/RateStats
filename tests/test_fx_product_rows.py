@@ -16,6 +16,20 @@ def offer(**changes):
 
 
 class FxProductRowsTests(unittest.TestCase):
+    def test_mixed_promotion_rolls_forward_currency_titles_in_either_column(self):
+        from market_rates.fx_promo_plan import promotion_sections
+        sheet = {
+            'B2': '新西兰元定期存款促销利率', 'B3': 'Tenor: 1 month',
+            'A7': '加元促销利率', 'B7': 'Tenor: 1 month',
+            'A11': '瑞士法郎促销利率', 'B11': 'Tenor: 1 month',
+            'A15': '港币促销利率', 'B15': 'Tenor: 1 month',
+            'A19': '新西兰元促销利率', 'B19': 'Tenor: 7 days',
+        }
+        self.assertEqual(promotion_sections(sheet, 21, 2, 'multi'), (
+            [(3, '1M', 'NZD'), (7, '1M', 'CAD'), (11, '1M', 'CHF'),
+             (15, '1M', 'HKD'), (19, '7D', 'NZD')], [2],
+        ))
+
     def test_current_rainbow_rejects_stale_quote_below_short_currency_group(self):
         from market_rates.fx_promo_plan import rainbow_public_cells
         from scripts.check_fx_promo import check_rainbow_public

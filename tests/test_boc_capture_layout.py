@@ -114,17 +114,26 @@ class CaptureResumeTests(unittest.TestCase):
             work = Path(folder).resolve()
             groups = ['SCB', 'RHB-CIMB-HLF', 'OCBC-HLB-SBI', 'UOB-ICBC-BOC']
             failed = work / 'RHB-CIMB-HLF'
+            scb = work / 'SCB'
+            scb_extraction = {'errors': ['llm: quote could not be bound'], 'pages': [{'ok': True, 'complete': True}]}
             old_capture = {'errors': ['CIMB https://bank.example/terms.pdf: certificate error']}
             for source in [*(work / group for group in groups),
                            *(work / ('remaining-' + bank.replace(' ', '-')) for bank in BANKS)]:
                 source.mkdir()
                 save(source / 'run.json', old_capture if source == failed else {'errors': ['TERMS_REVIEW: pending']})
                 save(source / 'config.snapshot.json', {'expected_banks': [source.name]})
+            save(scb / 'run.json', scb_extraction)
             state = work / 'workflow.json'
             save(state, dict(project=str(run_market_workflow.ROOT), mode='live', status='failed',
                              stage='合并银行', completed=groups + list(BANKS) + ['公开来源状态']))
 
             def recollect(argv, **_):
+                if argv[-1] == '--resume':
+                    self.assertEqual(argv[-3:], ['--out', str(scb), '--resume'])
+                    self.assertEqual(load(scb / 'run.json'), scb_extraction)
+                    self.assertNotIn(scb.name, load(state)['completed'])
+                    save(scb / 'run.json', {'errors': []})
+                    return
                 self.assertEqual(argv[-2:], ['--out', str(failed)])
                 self.assertFalse(failed.exists())
                 self.assertNotIn(failed.name, load(state)['completed'])
@@ -141,7 +150,9 @@ class CaptureResumeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'test reached merge'):
                     run_market_workflow.main()
 
-            run_step.assert_called_once()
+            self.assertEqual(run_step.call_count, 2)
+            self.assertIn(scb.name, load(state)['completed'])
+            self.assertEqual(list(work.glob('SCB-failed-*')), [])
             self.assertIn(failed.name, load(state)['completed'])
             self.assertEqual(load(next(work.glob(f'{failed.name}-failed-*')) / 'run.json'), old_capture)
 

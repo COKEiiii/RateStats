@@ -13,7 +13,7 @@ from market_rates.multi_bank_validation import plan_multi
 from market_rates.table_validation import sha
 from market_rates.weekly_history import baseline
 from market_rates.workbook_policy import bank_in_scope
-from scripts.platform_runtime import excel_command,prepare_environment,start_local_model
+from scripts.platform_runtime import excel_command,prepare_environment,retry_excel_write,start_local_model
 
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -24,15 +24,28 @@ def capture_needs_retry(folder):
     )
 
 
-def archive_failed_capture(folder,work):
+def archive_failed_capture(folder,work,*,reuse_scb_evidence=False):
     """Keep failed capture evidence and allow a fresh attempt on resume."""
     folder=Path(folder);work=Path(work)
     folder.resolve().relative_to(work.resolve())
     if folder.resolve().parent!=work.resolve():raise ValueError('Capture archive path outside workflow')
     if not folder.exists() or not capture_needs_retry(folder):return None
+    if reuse_scb_evidence and scb_extraction_needs_retry(folder):return None
     archived=work/(folder.name+'-failed-'+datetime.now().strftime('%H%M%S%f'))
     folder.rename(archived)
     return archived
+
+def scb_extraction_needs_retry(folder):
+    """Keep SCB's frozen pages when only its text extraction failed."""
+    path = folder/'run.json'
+    if not path.is_file():
+        return False
+    run = load(path)
+    errors = run.get('errors', [])
+    pages = run.get('pages', [])
+    return (bool(pages) and all(page.get('ok') and page.get('complete') for page in pages)
+            and any(error.startswith('llm:') for error in errors)
+            and all(error.startswith(('llm:', 'TERMS_REVIEW:')) for error in errors))
 
 def main():
     p=argparse.ArgumentParser()
@@ -63,8 +76,8 @@ def main():
     state=work/'workflow.json';save(state,manifest)
     def command(args,name,allowed=(0,),*,bank=None,step=None):
         print(name,flush=True)
-        run_step([str(x) for x in args],cwd=ROOT,env=env,name=name,log=work/(name+'.log'),
-                 allowed=allowed,bank=bank,step=step)
+        return run_step([str(x) for x in args],cwd=ROOT,env=env,name=name,log=work/(name+'.log'),
+                        allowed=allowed,bank=bank,step=step)
     def stage(key,fn,*,capture_folder=None):
         if key in manifest['completed']:
             # A collector can exit normally with download errors in run.json.
@@ -82,7 +95,7 @@ def main():
             for key,module in [('SCB','scripts.run_scb_pilot'),('RHB-CIMB-HLF','scripts.run_three_bank_pilot'),('OCBC-HLB-SBI','scripts.run_next_bank_pilot'),('UOB-ICBC-BOC','scripts.run_expansion_bank_pilot')]:
                 folder=work/key;source_folders.append(str(folder))
                 def collect(folder=folder,module=module,key=key):
-                    archive_failed_capture(folder,work)
+                    archive_failed_capture(folder,work,reuse_scb_evidence=key=='SCB')
                     args=[sys.executable,'-X','utf8','-m',module,'--out',folder]
                     if (folder/'run.json').exists():args+=['--resume']
                     command(args,key+'采集与验证',bank='SCB' if key=='SCB' else None,step='采集与核验')
@@ -162,7 +175,12 @@ def main():
         if manifest.get('inherited_board_plan'):
             planned=load(plan);planned['inherited_board_plan']=manifest['inherited_board_plan'];planned['unified_predecessor']=manifest.get('unified_predecessor');save(plan,planned)
         stage('输入明细',lambda:command([read_python,'-X','utf8','-m','scripts.build_validation_inputs',out],'生成输入明细'))
-        stage('生成Excel',lambda:command(excel_command('sgd','-PlanPath',plan,'-Retry'),'生成Excel副本'))
+        def generate_excel():
+            writer = excel_command('sgd','-PlanPath',plan,'-Retry')
+            # The two workbook writes can be interrupted independently.
+            retry_excel_write(lambda allowed: command(writer,'生成Excel副本',allowed),
+                              retries=2, delay_seconds=15)
+        stage('生成Excel',generate_excel)
         def precheck():
             command([read_python,'-X','utf8','-m','scripts.check_three_bank_validation','--plan',plan],'保存文件检查',(0,1))
             checks=load(out/'table-validation-checks.json')
@@ -170,7 +188,10 @@ def main():
             if failed:raise ValueError('插表检查未通过：'+str(failed))
         stage('文件初检',precheck)
         stage('历史样式',lambda:command(excel_command('style-check','-PlanPath',plan),'历史样式检查'))
-        stage('补充期限预览',lambda:command(excel_command('weekly-preview','-PlanPath',plan),'补充期限预览'))
+        def generate_previews():
+            writer = excel_command('weekly-preview','-PlanPath',plan)
+            retry_excel_write(lambda allowed: command(writer,'补充期限预览',allowed), delay_seconds=15)
+        stage('补充期限预览',generate_previews)
         def render():
             for pdf in out.glob('*-*.pdf'):render_pdf(pdf,pdf.with_suffix(''))
         stage('生成预览',render)

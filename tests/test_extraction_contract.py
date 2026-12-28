@@ -99,6 +99,21 @@ class LiteralExtractionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'连续文字'):
             bind_unit(self.raw,self.unit,'llm')
 
+    def test_cut_off_condition_uses_the_unique_contiguous_source_sentence(self):
+        prefix = 'To qualify, transfer Fresh Funds to your deposit account'
+        condition = prefix + ' and log in to Online Banking or SC Mobile to place your deposit.'
+        self.web['text'] += '\n\n' + condition + '\n\nAdditional info'
+        self.unit['text'] = self.web['text']
+        self.raw['terms'] = [dict(product_id=self.product['id'], kind='other', quote=prefix+'.', locator='eligibility')]
+        result = bind_unit(self.raw, self.unit, 'llm')
+        self.assertEqual(result['terms'][0]['quote'], condition)
+        self.assertEqual(result['terms'][0]['evidence'][0]['quote'], condition)
+        self.assertEqual(result['source_spelling_repairs'][0]['before'], prefix+'.')
+
+        self.unit['text'] += '\n\n' + prefix + ' or visit a branch to place your deposit.'
+        with self.assertRaisesRegex(ValueError, '连续文字'):
+            bind_unit(self.raw, self.unit, 'llm')
+
     def test_contained_rate_period_requires_printed_website_hierarchy(self):
         self.web['text'] = self.web['text'].replace('31 January','20 January')
         self.unit['text'] = self.web['text']

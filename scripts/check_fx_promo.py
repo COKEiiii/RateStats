@@ -89,10 +89,9 @@ def check(out):
     if 'product_merges' in p:
         # A merged amount interval can represent several identical source
         # quotes. Check every input exactly once, not presentation row counts.
-        research=[n for h in p['histories'] for e in h['existing'] for n in e.get('input_rows',[])]
-        research += [n for h in p['histories'] for i in h['inserts'] for r in i['rows'] for n in r.get('input_rows',[])]
+        from market_rates.fx_promo_plan import research_quote_issues
         rainbow=[n for bl in p['rainbow_blocks'] for g in bl['groups'] for r in g['rows'] for n in r.get('input_rows',[])]
-        test('Every insertable source quote in research exactly once',sorted(research),sorted(r['input_row'] for r in p['details'] if r['insertable']))
+        test('Every insertable source quote in research exactly once',research_quote_issues(p),dict(missing=[],extra=[]))
         test('Every eligible source quote in rainbow exactly once',sorted(rainbow),sorted(r['input_row'] for r in p['details'] if r.get('rainbow_insertable',r['insertable'])))
     else:
         test('Every insertable quote in research',sum(len(i['rows']) for h in p['histories'] for i in h['inserts'])+sum(bool(e.get('input_row')) for h in p['histories'] for e in h['existing']),sum(r['insertable'] for r in p['details']))

@@ -89,8 +89,13 @@ def boc_inventory(text):
         amount, rate = cells
         if not re.fullmatch(r'\d[\d,]*(?:\.\d+)?(?:\s*[-–—]\s*\d[\d,]*(?:\.\d+)?)?', amount):
             continue
-        if tenor is None or not re.fullmatch(r'\d+(?:\.\d+)?%?', rate):
+        if tenor is None:
             raise ValueError('BOC amount/rate row lacks an unambiguous tenor: '+line)
+        if rate == '-':
+            # BOC prints a dash for an amount tier without a published rate.
+            continue
+        if not re.fullmatch(r'\d+(?:\.\d+)?%?', rate):
+            raise ValueError('BOC rate cell unreadable: '+line)
         bounds = re.split(r'\s*[-–—]\s*', amount.replace(',', ''))
         slots.append(dict(tenor_value=tenor, amount_min=str(Decimal(bounds[0])),
                           amount_max=str(Decimal(bounds[1])) if len(bounds)==2 else None,

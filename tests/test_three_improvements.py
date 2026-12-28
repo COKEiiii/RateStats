@@ -42,6 +42,22 @@ class LinkEditTests(TestCase):
                     result=configuration(path)
         self.assertEqual(result['sources'][0]['urls'],[cells['D181']])
         self.assertEqual(result['pilot']['cell'],'D181')
+        self.assertEqual(result['browser_recovery_banks'], ['SCB'])
+        self.assertNotIn('browser_channel', result)
+
+    def test_scb_published_tenors_follow_the_visible_promotion_table(self):
+        from scripts.run_scb_pilot import published_tenors
+
+        page = {
+            "capture_scope": "configured_regions",
+            "text": "Only until 31 December.\nPROMOTIONAL INTEREST RATE\n\n"
+                    "4 months\tS$25,000\tPersonal Banking: 1.90% p.a.\n"
+                    "6 months\tS$25,000\tPersonal Banking: 2.00% p.a.",
+        }
+        pdf = {"capture_scope": "pdf", "text": "PROMOTIONAL INTEREST RATE\n12 months\tS$25,000"}
+        self.assertEqual(published_tenors([page, pdf]), ["4M", "6M"])
+        with self.assertRaisesRegex(ValueError, "未找到可核验的期限"):
+            published_tenors([pdf])
 
     def test_supplement_key_is_independent_of_row_and_rejects_duplicates(self):
         cells={'A90':'OCBC','C90':'OCBC-terms','D90':'https://www.ocbc.com/new-terms'}

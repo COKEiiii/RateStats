@@ -44,6 +44,28 @@ class SourceCoverageTests(TestCase):
         for changed in (rows[:-1],rows+[deepcopy(rows[0])],bad):
             with self.assertRaisesRegex(ValueError,'coverage mismatch'):verify_source_inventory(changed,[p])
 
+    def test_boc_dash_is_not_a_quote_and_preserves_adjacent_tiers(self):
+        page = self.page(['1.60', '1.90', '2.00'])
+        page['units'][0]['text'] += '\n6个月\t500\t1.70\n20,000\t2.20\n200,000\t-\n9个月\t500\t1.70'
+        rows = [offer('BOC', 'boc-sgd-mobile', rate='1.60')]
+        align_tables(rows, [], [page], 'llm')
+        self.assertEqual([(r['tenor_value'], r['amount_min'], r['rate_pct']) for r in rows], [
+            (3, '500', '1.60'), (3, '20000', '1.90'), (3, '200000', '2.00'),
+            (6, '500', '1.70'), (6, '20000', '2.20'), (9, '500', '1.70'),
+        ])
+        self.assertEqual(verify_source_inventory(rows, [page])[0]['verified'], 6)
+        invented = dict(rows[-2], amount_min='200000', rate_pct='0')
+        with self.assertRaisesRegex(ValueError, 'coverage mismatch'):
+            verify_source_inventory(rows + [invented], [page])
+
+    def test_boc_unreadable_rates_still_fail_closed(self):
+        text = self.page(['1.60', '?'])['units'][0]['text']
+        with self.assertRaisesRegex(ValueError, 'BOC rate cell unreadable'):
+            boc_inventory(text)
+        text = self.page(['-'])['units'][0]['text']
+        with self.assertRaisesRegex(ValueError, 'no readable rate slots'):
+            boc_inventory(text)
+
     def test_unrecognized_grid_cannot_claim_zero_expected(self):
         with self.assertRaises(ValueError):boc_inventory('新元\n起存金额\n年利率\n表格不可读取')
 

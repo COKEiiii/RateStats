@@ -16,7 +16,7 @@ from .common import confined, digest, load, save
 from .extraction_contract import compact, parse_tenor, parse_audience, parse_channel, check_reference, dates_in_quote
 from .schema import obj, normalize
 
-PROFILE = "scb-text-literal-v7"
+PROFILE = "scb-text-literal-v8"
 KINDS = ["fresh_funds", "account_status", "holding", "early_withdrawal", "priority_status",
          "renewal", "combinations", "rate_changes", "confirmation_precedence", "terms_precedence", "other"]
 KIND_LABELS = dict(zip(KINDS, ["新资金", "账户状态", "持有至到期", "提前支取", "优先客群身份",
@@ -213,6 +213,17 @@ def source_spelling(quote, source):
     return value  # The ordinary strict reference check will reject this.
 
 
+def complete_condition_sentence(quote, source):
+    """Recover a unique source sentence when a condition was cut short with a period."""
+    if not quote.endswith('.') or quote.endswith('..'):
+        return quote
+    prefix = re.compile(re.escape(quote[:-1]) + r' (?:and|or) ', re.I)
+    paragraphs = [compact(text) for text in re.split(r'\n[ \t]*\n', source)]
+    matches = [text for text in paragraphs
+               if prefix.match(text) and re.fullmatch(r'[^.!?]+[.!?]', text)]
+    return matches[0] if len(matches) == 1 else quote
+
+
 def bind_unit(raw, unit, lane):
     if not isinstance(raw, dict) or set(raw) != set(SCHEMA["properties"]):
         raise ValueError("逐页提取结构错误")
@@ -248,6 +259,8 @@ def bind_unit(raw, unit, lane):
                 e = reference(unit, quote, item["locator"])
                 if unit.get('text'):
                     literal = source_spelling(e['quote'], unit['text'])
+                    if name == 'terms' and item['kind'] == 'other' and literal not in compact(unit['text']):
+                        literal = complete_condition_sentence(literal, unit['text'])
                     if literal != e['quote']:
                         bound['source_spelling_repairs'].append(dict(page_id=e['page_id'], field=name, before=e['quote'], after=literal))
                         e['quote'] = literal

@@ -23,6 +23,8 @@ def prepare(waves,out,board):
     copy_pages(board,br['pages']);offers=[];run['source_statuses']=[]
     for src in waves:
         r=validate_wave(src);copy_pages(src,r['pages']);run['bank_dates'].update(r['bank_dates']);run['fx_sources'].append(str(Path(src).resolve()))
+        if r.get('same_day_reuse'):
+            run.setdefault('same_day_reuse',[]).append(r['same_day_reuse'])
         for s in r['sections']:
             with bank_step(s['bank'],'汇总',business='外币定存促销'):
                 if s.get('omitted_currency_note'):

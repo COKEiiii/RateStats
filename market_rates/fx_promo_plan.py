@@ -1,7 +1,7 @@
 """Preserve current board/SGD workbooks and update their FX promotion regions."""
 import re
 from pathlib import Path
-from collections import defaultdict
+from collections import Counter,defaultdict
 from decimal import Decimal
 from datetime import datetime,timedelta
 from .common import load,save,digest
@@ -18,7 +18,56 @@ from .board_cleanup import scb_audience
 from .sheet_names import unused_sheet_name
 from .fx_product_rows import consolidate_usd,source_rows,reuse_product_row
 
+OTHER_CURRENCY_LABELS={'AUD':'澳元','NZD':'新西兰元','EUR':'欧元','GBP':'英镑',
+                       'CAD':'加元','HKD':'港币','CHF':'瑞士法郎'}
+
 def tt(r):return str(r['tenor_value'])+r['tenor_unit']
+
+def promotion_sections(sheet, last_row, bank_col, currency):
+    """Read both legacy currency banners and labels on appended tenor rows."""
+    sections, banners = [], []
+    mixed = currency == 'multi'
+    for row in range(1,last_row+1):
+        header = sheet.get(col(bank_col)+str(row),'')
+        if mixed:
+            labels = [str(sheet.get('A'+str(row),'')), str(header)]
+            for label in labels:
+                if '促销' not in label:
+                    continue
+                for code, name in OTHER_CURRENCY_LABELS.items():
+                    if name in label or code in label.split():
+                        currency = code
+                        break
+                else:
+                    if '纽元' in label:
+                        currency = 'NZD'
+        tenor = tenor_label(header)
+        if tenor:
+            if currency == 'multi':
+                raise ValueError(f'其他外币促销利率第 {row} 行期限缺少币种标题')
+            sections.append((row,tenor,currency))
+        elif '促销' in str(header) or (mixed and '促销' in labels[0]):
+            banners.append(row)
+    seen = set()
+    for row,tenor,code in sections:
+        if (code,tenor) in seen:
+            raise ValueError(f'外币促销底稿第 {row} 行重复使用 {code} {tenor} 区块')
+        seen.add((code,tenor))
+    return sections,banners
+
+
+def research_quote_issues(plan):
+    """Identify missing and extra quote assignments before native Excel writes."""
+    actual = Counter()
+    for history in plan['histories']:
+        for item in history['existing']:
+            actual.update(item.get('input_rows',[]))
+        for insertion in history['inserts']:
+            for item in insertion['rows']:
+                actual.update(item.get('input_rows',[]))
+    expected = Counter(row['input_row'] for row in plan['details'] if row['insertable'])
+    return dict(missing=sorted((expected-actual).elements()), extra=sorted((actual-expected).elements()))
+
 
 def unmatched_caption(old_label):
     # Compatibility with older native checkpoints that used placeholders.
@@ -100,20 +149,15 @@ def plan(source,out,base):
         return dict(formula=formula(raw,sheet),expected=float(max(Decimal(r['rate_pct']) for r in rows)/100) if rows else '-',input_rows=sorted({r['input_row'] for r in raw}))
     histories=[];product_reuse=[];product_history_preservation=[]
     for name,cur,bc,cc in [('USD促销','USD',2,4),('CNY促销','CNY',1,3),('其他外币促销利率','multi',2,4)]:
-        s=b[name];oldmax=max(int(re.search(r'\d+',k)[0]) for k,v in s.items() if v is not None);sections=[];currency=cur
-        for row in range(1,oldmax+1):
-            v=s.get(col(bc)+str(row),'')
-            for zh,fx in [('澳元','AUD'),('欧元','EUR'),('英镑','GBP'),('新西兰元','NZD')]:
-                if zh in str(v):currency=fx
-            t=tenor_label(v)
-            if t:sections.append((row,t,currency))
+        s=b[name];oldmax=max(int(re.search(r'\d+',k)[0]) for k,v in s.items() if v is not None)
+        sections,banners=promotion_sections(s,oldmax,bc,cur)
         dv=cell_number(s.get(col(cc)+str(sections[0][0]+1)));previous=(datetime(1899,12,30)+timedelta(days=dv)).date().isoformat()
         if previous>run['as_of']:raise ValueError('Cannot insert an older period')
         inserts=[];existing=[];bank_bounds=[];history_candidates=[]
         for si,(start,t,currency) in enumerate(sections):
             stop=sections[si+1][0]-1 if si+1<len(sections) else oldmax
             # Currency title between tenor blocks is not a bank or a data row.
-            stop=min([r-1 for r in range(start+2,stop+1) if '促销' in str(s.get(col(bc)+str(r),''))]+[stop])
+            stop=min([r-1 for r in banners if start+2<=r<=stop]+[stop])
             anchors=[(r,canonical_bank(s[col(bc)+str(r)])) for r in range(start+2,stop+1) if s.get(col(bc)+str(r))]
             seen=set()
             for ai,(ar,bank) in enumerate(anchors):
@@ -145,14 +189,13 @@ def plan(source,out,base):
                 inserts.append(dict(before=stop+1,anchor=anchors[-1][0],bank=bank,label=bank,rows=rows,count=len(rows),new_bank=True))
         currencies=sorted({r['display_currency'] for r in valid}) if cur=='multi' else [cur]
         if cur=='multi':currencies=[c for c in currencies if c not in ('USD','CNY')]
-        labels={'AUD':'澳元','NZD':'新西兰元','EUR':'欧元','GBP':'英镑','CAD':'加元','HKD':'港币','CHF':'瑞士法郎'}
         for currency in currencies:
             missing=sorted({tt(r) for r in valid if r['display_currency']==currency}-{t for _,t,c in sections if c==currency},key=tenor_order)
             for t in missing:
                 rs=[r for r in valid if r['display_currency']==currency and tt(r)==t]
                 label='Tenor: '+t[:-1]+(' months' if t.endswith('M') else ' days')
                 inserts.append(dict(before=oldmax+1,anchor=sections[0][0]+2,bank='',label=label,
-                    currency_label=labels.get(currency,currency)+'促销利率' if cur=='multi' else '',
+                    currency_label=OTHER_CURRENCY_LABELS.get(currency,currency)+'促销利率' if cur=='multi' else '',
                     rows=[dict(bank=r['bank'],amount=caption(r),**entry([r])) for r in rs],
                     count=len(rs)+2,new_bank=True,kind='tenor',currency=currency))
         # Several new banks can share an insertion point; coalesce position order.
@@ -321,4 +364,6 @@ def plan(source,out,base):
     for r in details:r['rainbow_insertable']=r['insertable'] and (r['display_currency'],tt(r)) in displayed
     p['source_statuses']=run.get('source_statuses',[])
     p['limitations'] += [s['note'] for s in p['source_statuses']]
+    if any((issues:=research_quote_issues(p)).values()):
+        raise ValueError(f'外币调研报价分配不完整：缺少来源行 {issues["missing"]}，额外或重复来源行 {issues["extra"]}')
     out.mkdir(parents=True,exist_ok=False);save(out/'table-validation-plan.json',p);return p
